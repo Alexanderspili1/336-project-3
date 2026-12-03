@@ -333,3 +333,961 @@ I restarted the web server and tried an example question. It is working properly
 
 ChatGPT: That confirms the structured runner test, and you report that the browser question now works. The exact browser question and returned data were not included here, so the README should describe this as user-reported verification without inventing those details. For the frontend demo, record live questions, the result table and summary, sorting, the four-part debug panel, and a second question without restarting. Start recording after login so credentials are not shown.
 
+User: I want to understand the frontend itself better before I record the extra-credit demo. Can you walk me through how the React page is organized and give me a small code example for each part?
+
+ChatGPT: The page can stay in one small React entry file: define the example questions, keep the result-table component separate, and let the top-level `App` own the question, result, request, debug-panel, and sorting state. The browser should display the service response; it should not connect to PostgreSQL or handle SSH credentials.
+
+Start with the imports and examples:
+
+```jsx
+import React, { useMemo, useState } from "react";
+import { createRoot } from "react-dom/client";
+import "bootstrap/dist/css/bootstrap.min.css";
+import "./styles.css";
+
+const examples = [
+  "How many applications had a loan amount greater than the applicant's income?",
+  "What was the average applicant income for owner-occupied applications?",
+  "What was the most common denial reason?",
+];
+```
+
+`useMemo` is used by the table so sorting is derived from the rows instead of modifying the database response in place. Bootstrap supplies common layout and table styles, while `styles.css` handles the interface-specific look.
+
+User: What does the main component need to remember, and why is each piece state instead of a normal variable?
+
+ChatGPT: Those values change as the user types, submits a question, receives a response, or opens the debug section, so React state lets the page render the current value after each update:
+
+```jsx
+function App() {
+  const [question, setQuestion] = useState("");
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [sort, setSort] = useState({
+    column: null,
+    direction: "ascending",
+  });
+
+  // Event handlers and JSX go here.
+}
+```
+
+The form value is kept in `question`; `result` is either the structured response or `null`; `error` stores a visible request failure; `loading` prevents duplicate submissions; `debugOpen` controls the optional details; and `sort` tracks a selected result column and direction.
+
+User: How should the input field be connected to the state and limited to a reasonable size?
+
+ChatGPT: Use a controlled textarea so the value shown in the browser is always the value held by React. The HTML `required` attribute and the disabled submit button improve the basic interaction, while the service still validates the request independently:
+
+```jsx
+<label className="sr-only" htmlFor="question">
+  Ask a database question
+</label>
+<textarea
+  id="question"
+  value={question}
+  onChange={(event) => setQuestion(event.target.value)}
+  placeholder="e.g. What was the average applicant income for owner-occupied applications?"
+  maxLength={2000}
+  rows={3}
+  required
+/>
+```
+
+The value should be tested for whitespace before submission too. `required` alone treats spaces as a non-empty value, so the button can use `!question.trim()` to prevent that case.
+
+User: Can you show the question card markup around the textarea, including the read-only label and a few suggested questions?
+
+ChatGPT: Keep the form and examples in the same card so the suggested prompts simply populate the textarea. They do not submit automatically; the user can review or edit the suggestion before asking:
+
+```jsx
+<section className="question-card card shadow-sm" aria-labelledby="question-title">
+  <div className="section-heading">
+    <div>
+      <p className="eyebrow">YOUR QUESTION</p>
+      <h2 id="question-title">What would you like to know?</h2>
+    </div>
+    <span className="read-only-badge">READ-ONLY</span>
+  </div>
+
+  <form onSubmit={submitQuestion}>
+    {/* Controlled textarea goes here. */}
+    <div className="form-footer">
+      <span className="privacy-note">
+        Questions and results stay in this local session.
+      </span>
+      <button
+        className="submit-button btn btn-primary"
+        type="submit"
+        disabled={loading || !question.trim()}
+      >
+        {loading ? "Working…" : "Ask question"}
+      </button>
+    </div>
+  </form>
+
+  <div className="examples">
+    <span>Try an example</span>
+    {examples.map((example, index) => (
+      <button
+        key={example}
+        type="button"
+        onClick={() => setQuestion(example)}
+      >
+        {["Loan vs. income", "Owner-occupied income", "Denial reasons"][index]}
+      </button>
+    ))}
+  </div>
+</section>
+```
+
+Use `type="button"` on each example so clicking one does not accidentally submit the enclosing form. The prompt itself is still sent only when the user selects Ask question.
+
+User: I want the form to call the local API and show a useful error if the service returns a problem. What should the submission handler look like?
+
+ChatGPT: Prevent the browser's normal form navigation, clear the previous response, mark the request as loading, and make one JSON POST. Parse the response body and check the HTTP status before setting the result:
+
+```jsx
+async function submitQuestion(event) {
+  event.preventDefault();
+  setError("");
+  setResult(null);
+  setSort({ column: null, direction: "ascending" });
+  setLoading(true);
+
+  try {
+    const response = await fetch("/api/query", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    });
+    const payload = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        payload.error || `The request failed (${response.status}).`,
+      );
+    }
+
+    setResult(payload);
+  } catch (requestError) {
+    setError(
+      requestError.message
+      || "The request failed. Check the local server and try again.",
+    );
+  } finally {
+    setLoading(false);
+  }
+}
+```
+
+The `finally` block matters: it restores the button whether the browser request succeeds or fails. Clearing `result` at the start also avoids showing stale data under an error from a newer question.
+
+User: If I don't want a user to click submit repeatedly while the model is working, is disabling the button enough? What should the loading state say?
+
+ChatGPT: Disable it while loading and while the trimmed question is empty. A small visual spinner can accompany a text label so the status is not communicated by animation alone:
+
+```jsx
+<button
+  className="submit-button btn btn-primary"
+  type="submit"
+  disabled={loading || !question.trim()}
+>
+  {loading ? (
+    <>
+      <span className="spinner" aria-hidden="true" />
+      Working…
+    </>
+  ) : (
+    <>
+      Ask question <span aria-hidden="true">→</span>
+    </>
+  )}
+</button>
+```
+
+The inline `finally` in the handler should always reset `loading` to `false`. That prevents the interface from being stuck in its busy state if the server responds with an error.
+
+User: How should I display an error without making the whole page disappear?
+
+ChatGPT: Render the error near the form, with an alert role for assistive technology and a short recovery hint. Keep the entered question in the textarea so the user can edit it and retry:
+
+```jsx
+{error && (
+  <section className="error-card alert alert-danger" role="alert">
+    <span className="error-icon" aria-hidden="true">!</span>
+    <div>
+      <strong>Couldn’t complete that question</strong>
+      <p>{error}</p>
+      <span>Check the question or local server, then try again.</span>
+    </div>
+  </section>
+)}
+```
+
+Avoid replacing a failure with a fake empty table or a successful-looking answer. An invalid SQL response, disconnected SSH session, and malformed request need to remain visible as errors.
+
+User: What should the page show after a successful response? I want the natural-language answer and the actual database rows to be separate.
+
+ChatGPT: Use a result section containing one summary card and one database-output card. The displayed answer comes from `result.answer`; the table receives the structured `columns` and `rows` returned by the local service:
+
+```jsx
+{result && (
+  <section className="results" aria-live="polite">
+    <div className="results-heading">
+      <div>
+        <p className="eyebrow">QUERY COMPLETE</p>
+        <h2>Here’s what the data says</h2>
+      </div>
+      <button
+        className="debug-toggle"
+        type="button"
+        aria-expanded={debugOpen}
+        aria-controls="debug-panel"
+        onClick={() => setDebugOpen((open) => !open)}
+      >
+        {debugOpen ? "Hide details" : "Debug details"}
+      </button>
+    </div>
+
+    <article className="answer-card card shadow-sm">
+      <div>
+        <p className="eyebrow">AI SUMMARY</p>
+        <p className="answer-text">{result.answer}</p>
+      </div>
+    </article>
+
+    <article className="data-card card shadow-sm">
+      <p className="eyebrow">DATABASE RESULTS</p>
+      <h3>Query output</h3>
+      <ResultsTable
+        columns={result.columns}
+        rows={result.rows}
+        sort={sort}
+        onSort={sortBy}
+      />
+    </article>
+  </section>
+)}
+```
+
+The database output remains visible as its own evidence instead of being replaced by the summary sentence.
+
+User: Some results are wider than the screen. Can I make the table scroll without making the entire page scroll sideways?
+
+ChatGPT: Wrap the table in a dedicated overflow container. It can scroll horizontally for wide query output and vertically for long output while leaving the rest of the interface at the viewport width:
+
+```jsx
+<div
+  className="table-scroll table-responsive"
+  role="region"
+  aria-label="Database results"
+  tabIndex="0"
+>
+  <table className="table table-hover table-sm mb-0 align-middle">
+    {/* Table headings and rows go here. */}
+  </table>
+</div>
+```
+
+The `tabIndex` makes the region keyboard-focusable so a keyboard user can scroll it too. A short hint below the table can explain that headings sort and wide results can be scrolled.
+
+User: How can I make every column heading sortable, but keep the original order when two values are equal?
+
+ChatGPT: Sort a decorated copy of the rows. Each row carries its original index as a tie-breaker, so equal values stay stable. The original `rows` array is not mutated:
+
+```jsx
+const sortedRows = useMemo(() => {
+  if (sort.column === null) return rows;
+
+  return rows
+    .map((row, originalIndex) => ({ row, originalIndex }))
+    .sort((left, right) => {
+      const order = compareValues(
+        left.row[sort.column],
+        right.row[sort.column],
+      );
+      return (sort.direction === "ascending" ? order : -order)
+        || left.originalIndex - right.originalIndex;
+    })
+    .map(({ row }) => row);
+}, [rows, sort]);
+```
+
+This recalculates when the response rows or current sort changes. With no selected column, the returned rows stay in the database's original order.
+
+User: Values are strings in the JSON response. How should the comparator sort numbers numerically but text alphabetically?
+
+ChatGPT: First give NULL-like values a consistent position, then compare values numerically only when both strings can be converted to finite numbers. Otherwise use a locale-aware string comparison:
+
+```jsx
+function compareValues(left, right) {
+  if (left === null || left === undefined) {
+    return right == null ? 0 : 1;
+  }
+  if (right === null || right === undefined) return -1;
+
+  const leftNumber = Number(left);
+  const rightNumber = Number(right);
+  if (
+    left !== ""
+    && right !== ""
+    && Number.isFinite(leftNumber)
+    && Number.isFinite(rightNumber)
+  ) {
+    return leftNumber - rightNumber;
+  }
+
+  return String(left).localeCompare(String(right), undefined, {
+    numeric: true,
+    sensitivity: "base",
+  });
+}
+```
+
+Checking for the empty string prevents it from being interpreted as numeric zero. The locale comparison with `numeric: true` also gives more natural ordering to text values that contain numbers.
+
+User: Can you show the JSX for clickable headers, including the arrow and an accessibility attribute telling the current direction?
+
+ChatGPT: Map each returned column to a button in a table header. `aria-sort` is set on the active heading and is `"none"` for the others:
+
+```jsx
+<thead>
+  <tr>
+    {columns.map((column, index) => {
+      const active = sort.column === index;
+      const ariaSort = active ? sort.direction : "none";
+      return (
+        <th key={`${column}-${index}`} aria-sort={ariaSort}>
+          <button
+            className="sort-button"
+            type="button"
+            onClick={() => onSort(index)}
+            title={`Sort by ${column}`}
+          >
+            {column}
+            <span className="sort-indicator" aria-hidden="true">
+              {active
+                ? (sort.direction === "ascending" ? "↑" : "↓")
+                : "↕"}
+            </span>
+          </button>
+        </th>
+      );
+    })}
+  </tr>
+</thead>
+```
+
+The button is keyboard-operable by default, and its title provides context about which field it sorts.
+
+User: What does the click handler do when I click the same heading twice, or switch to another heading?
+
+ChatGPT: Switch to ascending when the selected column changes. If the same column is already ascending, the next click reverses it:
+
+```jsx
+function sortBy(column) {
+  setSort((current) => ({
+    column,
+    direction:
+      current.column === column && current.direction === "ascending"
+        ? "descending"
+        : "ascending",
+  }));
+}
+```
+
+Reset the sort to no selected column when a new question is submitted so a prior question's sort does not unexpectedly carry into a different result.
+
+User: The query can return NULL values or no rows. How should the component handle both cases without an exception?
+
+ChatGPT: Keep the rendering checks close to the table. Display NULL explicitly, and show a successful empty-result message when the columns exist but the row list is empty:
+
+```jsx
+{sortedRows.map((row, rowIndex) => (
+  <tr key={rowIndex}>
+    {columns.map((column, index) => (
+      <td key={`${column}-${index}`} title={row[index] ?? "NULL"}>
+        {row[index] === null
+          ? <span className="null-value">NULL</span>
+          : row[index]}
+      </td>
+    ))}
+  </tr>
+))}
+```
+
+Then after the table body:
+
+```jsx
+{rows.length === 0 && (
+  <p className="empty-state">
+    No rows matched this question. The query completed successfully.
+  </p>
+)}
+```
+
+There is a separate no-columns state too. If the response has no column names, return a message before rendering the table rather than trying to create malformed table headings.
+
+User: Can you put those pieces together into the actual results-table component?
+
+ChatGPT: Yes. This keeps sorting, empty handling, NULL display, and accessible column controls together:
+
+```jsx
+function ResultsTable({ columns, rows, sort, onSort }) {
+  const sortedRows = useMemo(() => {
+    if (sort.column === null) return rows;
+    return rows
+      .map((row, originalIndex) => ({ row, originalIndex }))
+      .sort((left, right) => {
+        const order = compareValues(
+          left.row[sort.column],
+          right.row[sort.column],
+        );
+        return (sort.direction === "ascending" ? order : -order)
+          || left.originalIndex - right.originalIndex;
+      })
+      .map(({ row }) => row);
+  }, [rows, sort]);
+
+  if (!columns.length) {
+    return <p className="empty-state">The query returned no columns.</p>;
+  }
+
+  return (
+    <div
+      className="table-scroll table-responsive"
+      role="region"
+      aria-label="Database results"
+      tabIndex="0"
+    >
+      <table className="table table-hover table-sm mb-0 align-middle">
+        <thead>
+          <tr>
+            {columns.map((column, index) => {
+              const active = sort.column === index;
+              return (
+                <th
+                  key={`${column}-${index}`}
+                  aria-sort={active ? sort.direction : "none"}
+                >
+                  <button
+                    className="sort-button"
+                    type="button"
+                    onClick={() => onSort(index)}
+                    title={`Sort by ${column}`}
+                  >
+                    {column}
+                    <span className="sort-indicator" aria-hidden="true">
+                      {active
+                        ? (sort.direction === "ascending" ? "↑" : "↓")
+                        : "↕"}
+                    </span>
+                  </button>
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          {sortedRows.map((row, rowIndex) => (
+            <tr key={rowIndex}>
+              {columns.map((column, index) => (
+                <td key={`${column}-${index}`} title={row[index] ?? "NULL"}>
+                  {row[index] === null
+                    ? <span className="null-value">NULL</span>
+                    : row[index]}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length === 0 && (
+        <p className="empty-state">
+          No rows matched this question. The query completed successfully.
+        </p>
+      )}
+    </div>
+  );
+}
+```
+
+This component expects the server response's `rows` to be arrays whose value order matches `columns`, which is the shape produced by the Python service.
+
+User: I want the debug section collapsed by default and to show exactly what was asked, what SQL ran, what the database returned, and what the model said. What's a clear pattern for that?
+
+ChatGPT: Store one boolean and toggle it from a button with `aria-expanded` and `aria-controls`. Render each stage into its own labeled section so the user can distinguish the source question, SQL, database output, and generated response:
+
+```jsx
+<button
+  className="debug-toggle"
+  type="button"
+  aria-expanded={debugOpen}
+  aria-controls="debug-panel"
+  onClick={() => setDebugOpen((open) => !open)}
+>
+  {debugOpen ? "Hide details" : "Debug details"}
+</button>
+
+<div
+  id="debug-panel"
+  className={`debug-panel${debugOpen ? " is-open" : ""}`}
+  hidden={!debugOpen}
+>
+  <section className="debug-box">
+    <h4>01 Original question</h4>
+    <pre>{result.question}</pre>
+  </section>
+  <section className="debug-box">
+    <h4>02 Generated SQL</h4>
+    <pre>{result.sql}</pre>
+  </section>
+  <section className="debug-box">
+    <h4>03 Database result</h4>
+    <pre>{result.result_text}</pre>
+  </section>
+  <section className="debug-box">
+    <h4>04 LLM answer</h4>
+    <pre>{result.answer}</pre>
+  </section>
+</div>
+```
+
+React renders these values as text, not as HTML. That is important for SQL and database text: they should be visible for debugging but not interpreted as markup.
+
+User: Some SQL or result output could be long. How can the debug panel stay readable without expanding forever?
+
+ChatGPT: Give each `pre` a maximum height and let its own content scroll. Allow long unbroken text to wrap so a token or generated SQL fragment does not force the entire page wide:
+
+```css
+.debug-box {
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid #e7ebf2;
+  border-radius: 7px;
+}
+
+.debug-box pre {
+  max-height: 250px;
+  margin: 0;
+  overflow: auto;
+  color: #42516b;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+```
+
+The debug grid can use two columns on larger screens, with the result and answer boxes spanning both columns:
+
+```css
+.debug-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.debug-wide {
+  grid-column: 1 / -1;
+}
+```
+
+User: How should the table style support sticky headings and horizontal scrolling?
+
+ChatGPT: Keep the scroll behavior on the wrapper, make the heading sticky within that scroll area, and avoid wrapping database fields into unreadable fragments:
+
+```css
+.table-scroll {
+  max-width: 100%;
+  max-height: 480px;
+  overflow: auto;
+  border: 1px solid #e6eaf1;
+  border-radius: 7px;
+}
+
+table {
+  min-width: 100%;
+}
+
+th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #f7f9fc !important;
+  color: #596986;
+  white-space: nowrap;
+}
+
+td {
+  max-width: 380px;
+  white-space: nowrap;
+}
+```
+
+The sticky header stays visible while moving through a long result, and the wrapper handles the wide columns rather than the whole document.
+
+User: What about visual focus and hover states for the sortable headings and buttons?
+
+ChatGPT: A lightweight custom button style can preserve a clear click target without changing the table structure. Keep the background transparent in the header and use a restrained color change on hover:
+
+```css
+.sort-button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.sort-button:hover {
+  color: #3150c5;
+}
+
+.sort-indicator {
+  color: #8b98ad;
+}
+
+.examples button,
+.debug-toggle {
+  border: 1px solid #dfe5ef;
+  border-radius: 6px;
+  background: white;
+  color: #596986;
+  font-size: 11px;
+  padding: 6px 9px;
+}
+```
+
+Keep the native focus indicator unless there is a specific replacement that remains visible. Keyboard users should be able to tab to the example, submit, debug, and sort buttons.
+
+User: Can you show the main layout CSS and the responsive rules in one place? I want to understand why the page still works on a narrow phone.
+
+ChatGPT: The layout has a capped content width on desktop and then changes spacing and grid behavior below 640 pixels. The mobile connection label hides its text while keeping the status marker, the debug grid becomes one column, and the footer stacks:
+
+```css
+.app-shell {
+  max-width: 1056px;
+}
+
+.topbar {
+  min-height: 72px;
+  border-bottom: 1px solid #e1e6ef;
+}
+
+.hero {
+  max-width: 640px;
+  padding: 58px 0 34px;
+}
+
+.question-card,
+.data-card {
+  border-color: #e2e7f0;
+  border-radius: 14px;
+}
+
+@media (max-width: 640px) {
+  .hero {
+    padding: 42px 0 25px;
+  }
+
+  .question-card,
+  .data-card {
+    padding: 17px;
+  }
+
+  .section-heading,
+  .results-heading {
+    align-items: flex-start;
+  }
+
+  .connection-status {
+    font-size: 0;
+  }
+
+  .form-footer {
+    align-items: flex-end;
+  }
+
+  .privacy-note {
+    max-width: 150px;
+  }
+
+  .examples > span {
+    width: 100%;
+  }
+
+  .debug-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .debug-wide {
+    grid-column: auto;
+  }
+
+  footer {
+    flex-direction: column;
+  }
+}
+```
+
+The small screen should still have its own result-table scroll area; the responsive table wrapper avoids squeezing every database column into the phone width.
+
+User: Is there a good way to make the page communicate its purpose and keep the browser request simple?
+
+ChatGPT: Put a short title, description, viewport metadata, and the React root in the HTML shell. The browser entry remains the only script:
+
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f5f7fb" />
+    <meta
+      name="description"
+      content="Ask natural-language questions about the HMDA database."
+    />
+    <title>HMDA Data Assistant</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+```
+
+Vite replaces that module entry during the production build and writes the browser assets to `dist`.
+
+User: I understand the browser part. How does the Python server make sure the output shape for the frontend stays consistent?
+
+ChatGPT: It should run the same query-generation, SQL-validation, remote-execution, and answer-generation functions as the command-line application, then return one JSON object with the fields the page uses:
+
+```python
+def process_web_question(model, schema_prompt, ssh_client, question):
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Enter a database question.")
+    if len(question) > 2_000:
+        raise ValueError("The question is too long; keep it under 2,000 characters.")
+
+    _raw_response, sql = generate_sql(model, schema_prompt, question)
+    result = execute_remote_query_data(ssh_client, sql)
+    answer = generate_answer(model, question, sql, result["display"])
+    return {
+        "question": question,
+        "sql": sql,
+        "columns": result["columns"],
+        "rows": result["rows"],
+        "result_text": result["display"],
+        "answer": answer,
+    }
+```
+
+This puts the validation and remote query on the Python side. The frontend receives only the data needed to display the outcome and the optional debug fields.
+
+User: What should the API do if somebody sends invalid JSON, a non-object JSON value, or a request that is too large?
+
+ChatGPT: Validate the request boundary before asking the model to do work. The server caps the body size, catches malformed UTF-8/JSON, and insists that the decoded payload is an object:
+
+```python
+MAX_REQUEST_BYTES = 16_384
+
+try:
+    content_length = int(self.headers.get("Content-Length", ""))
+except ValueError:
+    self._send_json(400, {"error": "A valid Content-Length header is required."})
+    return
+
+if content_length < 0 or content_length > MAX_REQUEST_BYTES:
+    self._send_json(413, {"error": "The request body is too large."})
+    return
+
+try:
+    payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError):
+    self._send_json(400, {"error": "Request body must be valid JSON."})
+    return
+
+if not isinstance(payload, dict):
+    self._send_json(400, {"error": "Request body must be a JSON object."})
+    return
+```
+
+Then pass `payload.get("question")` to the same question validation function. That way a missing question and a whitespace-only question are rejected consistently.
+
+User: Can the API return different HTTP statuses for bad input, unsafe generated SQL, and a database connection failure?
+
+ChatGPT: Yes. Catch only the expected error types and preserve the distinction in the JSON response. That lets the browser show the service's error text without presenting a failed query as a successful response:
+
+```python
+try:
+    response = process_web_question(
+        model,
+        schema_prompt,
+        ssh_client,
+        payload.get("question"),
+    )
+except SQLExtractionError as exc:
+    self._send_json(422, {"error": str(exc)})
+    return
+except ValueError as exc:
+    self._send_json(400, {"error": str(exc)})
+    return
+except RemoteQueryError as exc:
+    self._send_json(502, {"error": str(exc)})
+    return
+except RuntimeError as exc:
+    self._send_json(502, {"error": str(exc)})
+    return
+
+self._send_json(200, response)
+```
+
+Don't add a broad exception handler that converts unknown failures into an ordinary answer. Unexpected errors should remain visible to the developer rather than being swallowed.
+
+User: Since this service uses SSH, should I send the credentials to React in the JSON request?
+
+ChatGPT: No. Ask for the host, username, and hidden password in the terminal when starting the Python service. Establish SSH once on the Python side, retain that connection for the local server lifetime, and keep the browser request limited to the natural-language question:
+
+```jsx
+body: JSON.stringify({ question })
+```
+
+The frontend should not store a password, send it in a fetch call, or include it in a debug field. The page can show a static note that the connection is local, but it should not pretend that browser-side JavaScript owns the authenticated session.
+
+User: Can another computer on the network use the local API if it knows my IP address?
+
+ChatGPT: The HTTP server should bind to the loopback address, not every network interface. The server startup uses:
+
+```python
+server = HTTPServer(
+    ("127.0.0.1", args.port),
+    make_request_handler(model, schema_prompt, ssh_client),
+)
+```
+
+The handler also checks the `Host` header against `127.0.0.1` or `localhost` and the selected local port. For POST requests, it rejects an `Origin` from a different host. Those checks complement the loopback binding; they do not replace SQL validation or SSH host-key verification.
+
+User: What about serving the built React files? I don't want a URL path to read arbitrary files from my computer.
+
+ChatGPT: Resolve the requested path under the `dist` root, then verify the resolved candidate is still inside that root before reading it:
+
+```python
+relative_path = unquote(request_path).lstrip("/") or "index.html"
+root = FRONTEND_DIST.resolve()
+candidate = (root / relative_path).resolve()
+try:
+    candidate.relative_to(root)
+except ValueError:
+    self.send_error(404)
+    return
+
+if candidate.is_dir():
+    candidate = candidate / "index.html"
+if not candidate.is_file():
+    self.send_error(
+        404,
+        "Frontend build not found. Run `npm ci` and `npm run build` in tosubmit/frontend.",
+    )
+    return
+```
+
+This prevents a path containing traversal components from escaping the static build directory. If the build is missing, the message tells you how to produce it instead of returning an empty page.
+
+User: How should the JSON helper include the correct content type and keep responses from being cached?
+
+ChatGPT: Encode the payload as UTF-8 JSON, include its byte length, and add the response headers used by both success and error responses:
+
+```python
+def _send_json(self, status, payload):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    self.send_response(status)
+    self.send_header("Content-Type", "application/json; charset=utf-8")
+    self.send_header("Content-Length", str(len(body)))
+    self.send_header("Cache-Control", "no-store")
+    self.send_header("X-Content-Type-Options", "nosniff")
+    self.end_headers()
+    self.wfile.write(body)
+```
+
+Using `ensure_ascii=False` preserves ordinary international text in the answer, and calculating `Content-Length` after encoding ensures the header counts bytes rather than Python characters.
+
+User: I need a quick set of frontend checks before recording. What should I verify in the browser without making up database results?
+
+ChatGPT: Use the live service for successful database questions, and use simple interface behavior checks for the rest. The extra-credit checklist should cover:
+
+1. The question stays in the text area when it is edited, and a selected example fills the text area without submitting it.
+2. Empty or whitespace-only input cannot submit, and the button shows a loading state during a real request.
+3. A successful response displays its actual answer, columns, rows, and row count.
+4. Selecting a column sorts the displayed rows; selecting it again reverses the sort.
+5. NULL values and successful queries with no rows have readable states.
+6. A failed request displays the error and leaves the page usable for another attempt.
+7. Debug details begin closed and expose the four separate fields when opened.
+8. A narrow viewport keeps the page usable, and wide table output scrolls inside its results region.
+
+Don't substitute mocked values for the live database results in the demo. If the ILAB service is unavailable, state that it was unavailable rather than showing fabricated output as a live result.
+
+User: The browser page works with the loan-versus-income example. I can see the answer and table, and the debug panel shows the SQL. What should I check next?
+
+ChatGPT: Check that the other pieces work independently rather than treating one successful question as full frontend verification. Try the owner-occupied income and denial-reason examples against the live service, open and close the debug panel, sort by a result heading, and submit another question without restarting the web server. Record only the actual result rows and answers shown in your session.
+
+User: I tried sorting and then submitted a different question. Should the new result keep the old sort?
+
+ChatGPT: No; reset the sort when the new request starts. The handler sets `{ column: null, direction: "ascending" }` before the fetch, so the next response begins in the row order returned by the database. That avoids applying a previous result's column selection to a new result with a different shape.
+
+User: I also need the heading row count to make sense when the query returns one row versus several. How should I render it?
+
+ChatGPT: Use the actual number of rows and a singular/plural label:
+
+```jsx
+<span className="row-count">
+  {result.rows.length.toLocaleString()}{" "}
+  {result.rows.length === 1 ? "row" : "rows"}
+</span>
+```
+
+For example, zero rows reads “0 rows,” one row reads “1 row,” and larger values receive locale-appropriate separators.
+
+User: Could I include a short footer reminding users that this is local and read-only?
+
+ChatGPT: Yes. Keep it informative and consistent with how the service actually works:
+
+```jsx
+<footer>
+  <span>HMDA Data Assistant</span>
+  <span>Local inference · Read-only queries · No credentials in browser</span>
+</footer>
+```
+
+At small widths the footer can stack. Avoid claiming that no information is ever sent anywhere if the backend is communicating with ILAB; the precise point is that credentials remain in the local terminal and the browser UI is served on loopback.
+
+User: After all these pieces are together, which files should be in the frontend folder, and what is the final build check?
+
+ChatGPT: Keep the source, entry HTML, lockfile, and package manifest. The build output is generated locally:
+
+```text
+tosubmit/
+  web_app.py
+  frontend/
+    index.html
+    package.json
+    package-lock.json
+    src/
+      main.jsx
+      styles.css
+    dist/          generated by Vite
+```
+
+From `tosubmit/frontend`, run `npm ci` to install the pinned dependencies and `npm run build` to generate `dist`. Then start `web_app.py` from the project root and open its loopback URL. Do not copy `node_modules` into the submission. A successful build checks that Vite can compile the React source, but it does not by itself prove the live SSH/database flow; verify that separately with real questions.
+
+User: I ran the frontend checks. The build completed, the page loaded, the three live example questions returned results, and I could sort the table and toggle the debug panel. The page also fit on my phone-sized browser window.
+
+ChatGPT: That is a useful incremental verification report: the production bundle built, the live request path returned responses for each example, and the main table/debug/responsive interactions were exercised. Keep the values shown in the recording tied to the actual live responses. If you have not tested a particular failure case, describe it as a code-path check rather than claiming a live failure was reproduced.
+
