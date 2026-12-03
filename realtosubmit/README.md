@@ -51,6 +51,6 @@ Do not put credentials in source files or command-line arguments. The query sche
 
 ## Included records and attribution
 
-We included `demo.mp4`, `extracreditdemo.mp4`, and the consolidated reconstructed chat log, `ai_chat_logs__project-3-reconstructed-chat.txt`.
+We included `demo.mp4`, `extracreditdemo.mp4`, and the consolidated reconstructed chat log, `ai_chat_logs__project-3.txt`.
 
 We reused `load_preliminary.sql` from our Project 2. The 2017 New Jersey HMDA dataset is from the [CFPB](https://www.consumerfinance.gov/data-research/hmda/historic-data/); its data page does not specify a license. The model is distributed under the [Qwen Research License](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/blob/main/LICENSE). Python and frontend dependencies are listed in the requirements files and npm package manifest; we did not copy dependency source code into this submission.
