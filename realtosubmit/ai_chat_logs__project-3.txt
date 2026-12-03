@@ -1,0 +1,335 @@
+User: I need to build a local program that answers natural-language questions about the HMDA database. The instructor's examples ask about loan amounts compared with income, owner-occupied income, and denial reasons. What should I inspect first?
+
+ChatGPT: Start by checking what is actually present in your assigned database. The Project 2 schema may have normalized tables, but the assigned database could instead expose a single preliminary table. In psql, you can list user tables with:
+
+```sql
+SELECT schemaname, tablename
+FROM pg_catalog.pg_tables
+WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY schemaname, tablename;
+```
+
+Once you know which table is available, check the relevant columns and counts. That will keep the prompt grounded in your actual schema rather than an assumed one.
+
+User: I connected to database `ais113`. The `hmda_normalized` schema has no relations. The only table listed is `ais113.preliminary`. How can I tell whether it has the fields and rows needed?
+
+ChatGPT: Check the fields needed for the three questions. This count query also shows how much data is missing from each field:
+
+```sql
+SELECT COUNT(*) AS total_rows,
+       COUNT(loan_amount_000s) AS loan_amounts_present,
+       COUNT(applicant_income_000s) AS incomes_present,
+       COUNT(owner_occupancy) AS occupancy_values_present,
+       COUNT(denial_reason_1) + COUNT(denial_reason_2) +
+         COUNT(denial_reason_3) AS denial_reason_entries
+FROM ais113.preliminary;
+```
+
+User: It returned 349,563 total rows, 349,409 loan amounts, 299,048 incomes, 349,563 occupancy values, and 45,088 non-NULL denial-reason entries.
+
+ChatGPT: That provides enough data for the suggested questions using `ais113.preliminary`. Both loan amount and applicant income are in thousands of dollars. Comparisons and averages should preserve SQL's normal NULL behavior, and the denial-reason query should count only non-NULL reason entries.
+
+User: The prompt needs a small schema excerpt. Which columns and meanings should I include?
+
+ChatGPT: Include only the columns the model needs: `loan_amount_000s`, `applicant_income_000s`, `owner_occupancy`, `action_taken`, and each denial-reason code/name pair. State that `owner_occupancy = 1` is owner-occupied and `action_taken = 3` means denied by the financial institution. For a common-reason query, each denied application can have up to three reasons, so combine those slots and exclude NULL values from each one.
+
+User: Which local model will satisfy the four-billion-parameter limit?
+
+ChatGPT: Qwen2.5-Coder-3B-Instruct is one option. The Q5_K_M GGUF version has 3.09 billion parameters, which is within the limit. `llama-cpp-python` can run it locally; keep the weights outside the submission folder and record the exact model and package versions in the README.
+
+User: I downloaded `qwen2.5-coder-3b-instruct-q5_k_m.gguf`. A CPU build of `llama-cpp-python` failed on my Windows machine with an illegal-instruction error.
+
+ChatGPT: That points to a runtime build that is not compatible with the machine. On a compatible NVIDIA system, try the matching CUDA wheel and runtime packages. Keep the CPU/GPU setup and pinned package versions in the README so the installation can be reproduced.
+
+User: The CUDA 12.4 wheel loaded the model. The selected model is Qwen2.5-Coder-3B-Instruct Q5_K_M, 3.09 billion parameters.
+
+ChatGPT: Good, that confirms the selected model is below the assignment's four-billion limit. Next, build the ILAB runner so it accepts one query and rejects writes before calling PostgreSQL.
+
+User: How should I write the ILAB runner? I want it to print readable results and an understandable empty result.
+
+ChatGPT: Use Python's `subprocess` module to call `psql` with an argument list. Validate that the input is one SELECT or WITH statement, wrap it in a read-only transaction, and let psql format the output. For example, the transaction wrapper in the runner can be:
+
+```python
+statement = query[:semicolon].rstrip() if semicolon is not None else query.rstrip()
+if not statement:
+    raise ValueError("The SQL query cannot be empty.")
+return "BEGIN TRANSACTION READ ONLY;\n{}\n;\nCOMMIT;".format(statement)
+```
+
+The code should also account for quoted strings and comments when looking for a statement-ending semicolon, so semicolons inside a string do not look like a second query.
+
+User: I pasted Python commands while my prompt was `ais113=>`. Now the terminal shows `ais113->`.
+
+ChatGPT: `ais113=>` is the PostgreSQL prompt, not the Linux shell. Press Ctrl+C to cancel the unfinished SQL input, type `\q` to leave psql, and wait for a prompt like `ais113@ilab:~$` before running Python commands.
+
+User: I see `ais113@ilab4:~$` and `ls` shows `ilab_script.py`. What should I test?
+
+ChatGPT: Try a count, an empty result, and a write statement. Run them from the ILAB shell:
+
+```sh
+python3 ~/ilab_script.py "SELECT COUNT(*) AS total FROM ais113.preliminary;"
+python3 ~/ilab_script.py "SELECT 1 AS no_rows WHERE FALSE;"
+python3 ~/ilab_script.py "UPDATE ais113.preliminary SET action_taken = action_taken;"
+```
+
+User: The count query showed `349563` and `(1 row)`. The empty query showed `no_rows` and `(0 rows)`. The UPDATE printed `ERROR: Only a SELECT query is allowed.`
+
+ChatGPT: Those checks cover the main runner boundaries: a readable result, an empty result, and rejection of a write query. Local tests should also cover CTEs, quoted semicolons, and multiple statements.
+
+User: The local runner tests pass too. How should the local model output be handled before the query is sent?
+
+ChatGPT: Ask for exactly one read-only SELECT, but do not trust the model's format. Strip one surrounding SQL code fence if present, parse the result in ordinary code, and reject prose, empty text, multiple statements, writes, or tables outside the allowed schema.
+
+Here is the acceptance check used after parsing the response:
+
+```python
+if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+    raise SQLExtractionError(
+        "The model must return exactly one read-only SELECT query.",
+        raw_response,
+    )
+statement = statements[0]
+if any(isinstance(node, (exp.Insert, exp.Update, exp.Delete, exp.Merge)) for node in statement.walk()):
+    raise SQLExtractionError("Write operations are not allowed in a SELECT query.", raw_response)
+```
+
+The raw response can be retained for a local debugging option, but it should not be confused with the SQL that passed validation.
+
+User: The model once returned `FROM preliminary` without a schema, and it tried to count NULL denial slots.
+
+ChatGPT: Put the denial-slot and table-name rules in the prompt, then enforce the table restriction in code. The program can qualify the known `preliminary` table as `ais113.preliminary`; for denial reasons, the SQL should filter each slot to non-NULL values before counting.
+
+User: What should the second prompt contain so the answer is based on the real database output?
+
+ChatGPT: Include the original question, the validated SQL, and the actual result table. Tell the model to answer only from those results and to say when the results are empty or insufficient. For example, the submitted prompt builder uses instructions like these:
+
+```python
+return (
+    "Answer the user's question in one concise natural-language sentence "
+    "using only the database results below. Do not return only a bare number "
+    "or repeat the table without explaining what it means. "
+    "Do not infer facts that are not shown in the results. If the results "
+    "are empty, incomplete, or do not answer the question, say so plainly. "
+    "Do not claim that a query succeeded beyond the result text provided.\n\n"
+    "Original question:\n{}\n\n"
+    "Executed SQL:\n{}\n\n"
+    "Database results:\n{}\n\n"
+    "Answer:"
+).format(question.strip(), sql.strip(), results.strip())
+```
+
+User: The tests cover empty output, prose, UPDATE, and multiple statements. The local suite passes, and the model has generated SQL for the three sample questions.
+
+ChatGPT: Keep those checks, and make sure a model or database error stays an error rather than looking like a successful answer. A real result table should be the only source used by the second prompt.
+
+User: How do I connect the local model to the runner on ILAB?
+
+ChatGPT: Open an SSH connection with Paramiko, require the host key to be present in `known_hosts`, and send the validated SQL to `~/ilab_script.py` as one safely quoted argument. Ask for the username at runtime and use `getpass.getpass()` for the password. Do not put credentials in the source or a command-line argument.
+
+One important SSH setting is:
+
+```python
+client.load_system_host_keys()
+client.set_missing_host_key_policy(paramiko.RejectPolicy())
+```
+
+This rejects unknown or changed host keys instead of silently trusting them.
+
+User: The local program asks for the host, username, and password. What should I enter?
+
+ChatGPT: Use `ilab.cs.rutgers.edu` as the host and your Rutgers NetID as the username. Enter the password only at the hidden prompt. If you use CS two-factor authentication, follow the CS Password guidance shown by ILAB. Do not send the password in chat.
+
+User: I tried launching `database_llm.py` with a relative path, but Python says it cannot find the file.
+
+ChatGPT: The relative path is interpreted from PowerShell's current directory. Change to the project root first, then run the script:
+
+```powershell
+Set-Location "C:\Users\Alexa\Programming\SQL\336-project-3"
+& "C:\Users\Alexa\.venvs\336-project-3\Scripts\python.exe" .\tosubmit\database_llm.py
+```
+
+You can also use the full path to the Python script if you want to launch it from another directory.
+
+User: The program is asking for the host and credentials now. What question should I try first?
+
+ChatGPT: Try the instructor's comparison question: “How many applications had a loan amount greater than the applicant's income?” It should compare `loan_amount_000s` with `applicant_income_000s`. Both values are in thousands, so the comparison does not require converting units.
+
+User: The program generated this SQL:
+
+```sql
+SELECT COUNT(*) AS application_count
+FROM ais113.preliminary
+WHERE loan_amount_000s > applicant_income_000s;
+```
+
+The result table showed `application_count = 260878`, and the model answer was only `260878`.
+
+ChatGPT: The SQL matches the question, and the returned result means 260,878 applications had a loan amount greater than the applicant's income. Rows missing either value are excluded by SQL's comparison behavior. The result is valid, but the explanation would be clearer as a sentence.
+
+User: How can I get the summary to explain the count instead of returning just a bare number?
+
+ChatGPT: Ask for a concise explanatory sentence in the second prompt, while still restricting it to the database table. Then test the prompt with the real result text. A local model check using the provided table returned, “260,878 applications had a loan amount greater than the applicant's income.” That prompt check did not run the query again.
+
+User: I ran the average-income question through the application. It generated `AVG(applicant_income_000s)` for `owner_occupancy = 1`, returned `159.5787796617714156`, and answered that the average income was approximately `$159,580`.
+
+ChatGPT: Since the database values are in thousands of dollars, that answer is a reasonable rounded conversion to dollars.
+
+User: I also ran the denied-loan question. The SQL combined the three non-NULL denial-reason slots for `action_taken = 3`. The database returned `Debt-to-income ratio` with a count of `11821`.
+
+ChatGPT: That identifies the most frequently reported denial reason. Be precise in the README: the count is of non-NULL reason reports across the three slots, not necessarily distinct denied applications.
+
+User: What should go in the README and submission folder?
+
+ChatGPT: Include the team roster and shared contributions, model identity and parameter count, package installation steps, secure setup, exact run instructions, challenges, findings, and extra-credit status. Include the runner, local program, setup SQL, prompt file, chat log, and demo. Clearly distinguish user-reported live database results from mocked local tests.
+
+User: The team is the same as Project 2. We all worked together throughout the entire thing. Do I need to list contributions separately?
+
+ChatGPT: The assignment asks for names and contributions. You can list the confirmed Project 2 team and say the team collaborated across database investigation, implementation, testing, and documentation rather than assigning exclusive roles.
+
+User: I added the core demo. Is there a length maximum?
+
+ChatGPT: The assignment instructions do not state a maximum duration. Keep the recording focused on three distinct successful questions, their result tables and explanations, and the exact `exit` behavior. Avoid showing passwords.
+
+User: My professor said the reconstructed logs should read like an ordinary ChatGPT conversation, include incremental checks, and have the reconstruction disclaimer only at the end.
+
+ChatGPT: Use a chronological question-and-answer format: describe the problem, ask for a suggestion, try it, and report the observed result. Include the code help as assistant messages where it was provided, rather than describing behind-the-scenes editing steps.
+
+User: I want to add the optional frontend extra credit after the core is stable. What should the interface do?
+
+ChatGPT: A small React interface can send a question to a local Python service, display the database result table and LLM explanation, and let the user ask again without restarting. Make each column sortable, put wide results in a horizontally scrollable container, show a clear empty-result state, and provide a toggleable debug panel with four separate fields: original question, generated SQL, database result, and LLM answer. Keep SSH credentials in the terminal, never in the browser.
+
+User: How can the result formatting keep column headings readable and show empty results?
+
+ChatGPT: A small formatter can keep each column wide enough for its heading or longest value, render NULL explicitly, and show a row count even when there are no rows. The submitted helper is:
+
+```python
+def format_result_table(columns, rows):
+    """Render structured query results as a readable, width-aware text table."""
+    if not columns:
+        return "(No columns returned.)"
+
+    text_rows = [
+        ["<NULL>" if value is None else str(value) for value in row]
+        for row in rows
+    ]
+    widths = [
+        max([len(str(column))] + [len(row[index]) for row in text_rows])
+        for index, column in enumerate(columns)
+    ]
+
+    def format_row(values):
+        return "| " + " | ".join(
+            str(value).ljust(widths[index]) for index, value in enumerate(values)
+        ) + " |"
+
+    divider = "+-" + "-+-".join("-" * width for width in widths) + "-+"
+    output = [divider, format_row(columns), divider]
+    output.extend(format_row(row) for row in text_rows)
+    output.extend([divider, "({} row{})".format(len(rows), "" if len(rows) == 1 else "s")])
+    return "\n".join(output)
+```
+
+User: How should the Python side connect one browser question to the existing model and database workflow?
+
+ChatGPT: Keep the sequence explicit: generate and validate SQL, run it remotely, build the result text from the returned rows, then summarize only that text. The submitted Python function follows this pattern:
+
+```python
+def process_web_question(model: Any, schema_prompt: str, ssh_client: Any, question: Any) -> dict[str, Any]:
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Enter a database question.")
+    if len(question) > MAX_QUESTION_LENGTH:
+        raise ValueError("The question is too long; keep it under 2,000 characters.")
+
+    _raw_response, sql = generate_sql(model, schema_prompt, question)
+    result = execute_remote_query_data(ssh_client, sql)
+    answer = generate_answer(model, question, sql, result["display"])
+    return {
+        "question": question,
+        "sql": sql,
+        "columns": result["columns"],
+        "rows": result["rows"],
+        "result_text": result["display"],
+        "answer": answer,
+    }
+```
+
+User: What does the browser need to send, and how should it report a failed request?
+
+ChatGPT: The browser only needs to send the question and display the structured answer returned by the local service. For example, the frontend submission handler can look like:
+
+```javascript
+const response = await fetch("/api/query", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ question }),
+});
+const payload = await response.json();
+if (!response.ok) {
+  throw new Error(payload.error || `The request failed (${response.status}).`);
+}
+setResult(payload);
+```
+
+Keep the error visible and recoverable so the user can correct a question or retry.
+
+User: Keep the CSS simpler than that; feel free to use Bootstrap.
+
+ChatGPT: Bootstrap is a good fit for the standard layout and table styles. Use a short local stylesheet only for the page colors, spacing, and responsive overflow. Bundle Bootstrap locally rather than relying on a runtime CDN.
+
+User: I ran `npm run build`, and it picked Vite 8.1.0 from a parent folder. It failed to resolve the `react` import.
+
+ChatGPT: The project dependencies had not been installed in `tosubmit/frontend`, so npm used a Vite executable from a parent directory. Run `npm ci` in the frontend directory first; that installs the versions pinned by this project's package lock. Then run `npm run build`.
+
+User: After installing the locked packages, `npm run build` finished successfully with Vite 6.4.6.
+
+ChatGPT: Great. Keep `package-lock.json` with the frontend sources so `npm ci` restores the same React, Bootstrap, and Vite versions. Do not include the generated `node_modules` directory in the submission.
+
+User: The frontend built. How do I open it, and should I make a new video for extra credit?
+
+ChatGPT: The build creates static files, but it does not start the Python service. From the repository root, run:
+
+```powershell
+& 'C:\Users\Alexa\.venvs\336-project-3\Scripts\python.exe' .\tosubmit\web_app.py
+```
+
+Enter the SSH details in the terminal. After the server prints `http://127.0.0.1:8000`, open that URL in the browser. Yes, record a separate frontend demo if you want video evidence of the extra credit; the existing core demo does not show the new interface.
+
+User: I ran that command from `C:\Users\Alexa`, and Python could not find `.\tosubmit\web_app.py`.
+
+ChatGPT: That path is relative to the current directory. Either change to the project root first:
+
+```powershell
+Set-Location 'C:\Users\Alexa\Programming\SQL\336-project-3'
+& 'C:\Users\Alexa\.venvs\336-project-3\Scripts\python.exe' .\tosubmit\web_app.py
+```
+
+or use the full path to `web_app.py`.
+
+User: The page opened, but clicking an example showed `ilab_script.py: error: unrecognized arguments: --json`.
+
+ChatGPT: The browser service calls the runner's `--json` mode to build sortable tables. Your ILAB home-directory copy predates that option. From the repository root, copy the current runner to ILAB:
+
+```powershell
+scp .\tosubmit\ilab_script.py ais113@ilab.cs.rutgers.edu:~/ilab_script.py
+```
+
+Do not include a password in the command. Then log in to ILAB and test the JSON mode from the ILAB shell.
+
+User: I copied the file. A one-line SSH test returned `unrecognized arguments: 1 AS test`.
+
+ChatGPT: The usage output included `--json`, so the new runner was copied. The one-line PowerShell SSH command lost the query's quote grouping. Log in interactively and type the query at the ILAB prompt:
+
+```sh
+python3 ~/ilab_script.py 'SELECT 1 AS test' --json
+```
+
+User: It returned:
+
+```json
+{"columns": ["test"], "rows": [["1"]]}
+```
+
+I restarted the web server and tried an example question. It is working properly now.
+
+ChatGPT: That confirms the structured runner test, and you report that the browser question now works. The exact browser question and returned data were not included here, so the README should describe this as user-reported verification without inventing those details. For the frontend demo, record live questions, the result table and summary, sorting, the four-part debug panel, and a second question without restarting. Start recording after login so credentials are not shown.
+
