@@ -41,8 +41,6 @@ The CUDA 12.4 wheel loaded the model. The selected model is Qwen2.5-Coder-3B-Ins
 
 Good, that confirms the selected model is below the assignment's four-billion limit. Next, build the ILAB runner so it accepts one query and rejects writes before calling PostgreSQL.
 
-Later review note (December 10, 2026): In a subsequent chat, the Windows CUDA setup was identified as a possible documentation gap. The code in database_llm.py searches installed NVIDIA package directories for cuda_runtime/bin and cublas/bin and registers existing directories with os.add_dll_directory before importing llama_cpp. It retains the returned handles so the DLL search paths remain active. This note describes the code; it does not establish whether earlier AI assistance was used to write it.
-
 How should I write the ILAB runner so the results are readable, including when there are no rows?
 
 Use Python's `subprocess` module to call `psql` with an argument list. Validate that the input is one SELECT or WITH statement, wrap it in a read-only transaction, and let psql format the output. For example, the transaction wrapper in the runner can be:
