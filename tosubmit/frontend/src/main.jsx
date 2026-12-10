@@ -4,9 +4,22 @@ import "bootstrap/dist/css/bootstrap.min.css";
 import "./styles.css";
 
 const examples = [
-  "How many applications had a loan amount greater than the applicant's income?",
-  "What was the average applicant income for owner-occupied applications?",
-  "What was the most common denial reason?",
+  {
+    question: "How many applications had a loan amount greater than the applicant's income?",
+    label: "Loan vs. income",
+  },
+  {
+    question: "What was the average applicant income for owner-occupied applications?",
+    label: "Owner-occupied income",
+  },
+  {
+    question: "What was the most common denial reason?",
+    label: "Denial reasons",
+  },
+  {
+    question: "Show the 25 applications with the highest non-NULL loan amounts.",
+    label: "Highest loan amounts",
+  },
 ];
 
 function compareValues(left, right) {
@@ -160,6 +173,7 @@ function App() {
         <form onSubmit={submitQuestion}>
           <label className="sr-only" htmlFor="question">Ask a database question</label>
           <textarea
+            className="question-input form-control"
             id="question"
             value={question}
             onChange={(event) => setQuestion(event.target.value)}
@@ -177,9 +191,9 @@ function App() {
         </form>
         <div className="examples">
           <span>Try an example</span>
-          {examples.map((example, index) => (
+          {examples.map(({ question: example, label }) => (
             <button key={example} type="button" onClick={() => setQuestion(example)}>
-              {["Loan vs. income", "Owner-occupied income", "Denial reasons"][index]}
+              {label}
             </button>
           ))}
         </div>

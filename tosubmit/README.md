@@ -21,7 +21,7 @@ The user has reported these three end-to-end runs through the application:
 2. Average applicant income for owner-occupied applications: `AVG(applicant_income_000s)` returned `159.5787796617714156` (thousands of dollars); the model explained this as approximately `$159,580`.
 3. Most common denial reason among denied applications: the query returned “Debt-to-income ratio” with `11821` reports. This counts non-NULL reason entries across the three reason slots, not distinct applications.
 
-These are user-pasted live outputs, not independently captured runs by the author. Earlier user-reported ILAB runner checks returned 349,563 rows for a count query, `(0 rows)` for an empty query, and rejected an `UPDATE`. `demo.mp4` is the user's core-project demo, and `extracreditdemo.mp4` is the separate extra-credit frontend demo. Neither video's contents were independently inspected.
+These are user-pasted live outputs, not independently captured runs by the author. Earlier user-reported ILAB runner checks returned 349,563 rows for a count query, `(0 rows)` for an empty query, and rejected an `UPDATE`. `demo.mp4` is the core-project demo; the previous `extracreditdemo.mp4` showed NULL loan amounts for the highest-loan question, so it was removed and must be replaced with a corrected frontend recording.
 
 Challenges included keeping NULL denial-reason slots out of the frequency count and getting the local Windows model runtime working: the CPU wheel failed on the test machine, so the tested setup uses the CUDA 12.4 wheel. An interesting data detail is that some applications lack an income or loan amount, so comparisons and averages must preserve SQL's NULL behavior.
 
@@ -33,16 +33,15 @@ Challenges included keeping NULL denial-reason slots out of the frequency count 
 - `web_app.py` — loopback-only HTTP service connecting the browser to the local model and ILAB query runner.
 - `frontend/` — React UI, Bootstrap dependency, npm lockfile, and production build served by `web_app.py`.
 - `ilab_script.py` — standalone ILAB runner; accepts one SELECT query as its first command-line argument and prints psql's aligned table. Its optional `--json` mode returns structured rows for the browser.
-- `database_prompt.txt` — compact schema excerpt, examples, and SQL-generation rules.
-- `load_preliminary.sql` — Project 2 team's preliminary-table loader. It expects the source CSV; the large CSV is not included.
+- `database_prompt.txt` — schema columns and SQL-generation rules.
+- `load_preliminary.sql` — the Project 2 submission's copy of the Preliminary loader originally created for Project 1. It expects the source CSV; the large CSV is not included.
 - `requirements.txt` and `requirements-windows-cuda.txt` — pinned Python dependencies and tested Windows CUDA setup.
 - `ai_chat_logs/project-3-reconstructed-chat.txt` — one chronological Q&A-style reconstruction showing the project's incremental checks and a single final disclaimer.
 - `frontend_demo_checklist.md` — exact steps to run and record the extra-credit UI without exposing credentials.
-- `demo.mp4` — user-provided core-project demonstration. It is not claimed to show the frontend.
-- `extracreditdemo.mp4` — separate extra-credit frontend demonstration; its contents were not independently inspected.
+- The flattened `realtosubmit/` folder holds the upload-ready frontend sources, production build, and core-project demonstration. Record the replacement extra-credit demo before final upload.
 
 The results-summary prompt is completely assembled in `build_results_prompt()` in `database_llm.py`, so a separate prompt file is not needed.
-The frontend demo is included as `extracreditdemo.mp4`; the checklist remains available if you need to repeat the recording.
+The prior extra-credit recording showed NULL loan amounts for a highest-loan question and was removed from the upload folder. Record a replacement as `realtosubmit/extracreditdemo.mp4` using [the recording guide](../revisions/recording-new-extra-credit-video.md).
 
 **Database setup warning:** `load_preliminary.sql` drops any existing `Preliminary` and staging tables before rebuilding them. Run it only in a fresh, disposable database, with the source CSV in the psql client's working directory. Do not run it against the shared assigned database; that database is already provisioned.
 
@@ -71,7 +70,27 @@ Download the `qwen2.5-coder-3b-instruct-q5_k_m.gguf` file from the model reposit
 $env:QWEN_GGUF_PATH = "C:\path\to\qwen2.5-coder-3b-instruct-q5_k_m.gguf"
 ```
 
-For another platform, install `requirements.txt` and the platform-appropriate `llama-cpp-python` build/runtime. Only the Windows CUDA setup above was exercised for local model inference; other platforms are not claimed as tested.
+### Linux/macOS CPU installation
+
+Install Python 3.11 and a C++ compiler with CMake (for example, the Xcode Command Line Tools on macOS or `build-essential` and `cmake` on Debian/Ubuntu). The base requirements build/run `llama-cpp-python` without the Windows CUDA packages:
+
+```sh
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r tosubmit/requirements.txt
+```
+
+For Windows CPU-only setup, use the same base requirements instead of the CUDA-specific file. A compatible C++ build toolchain may be needed if pip builds `llama-cpp-python` locally:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r .\tosubmit\requirements.txt
+```
+
+The Windows CUDA setup above is the only local model runtime exercised by the team. The Linux/macOS and CPU instructions are provided for reproducibility but are not claimed as tested.
 
 ### Frontend packages
 
@@ -95,6 +114,8 @@ ssh <NetID>@ilab.cs.rutgers.edu
 ```
 
 The remote runner invokes `psql` on ILAB. `psql` uses libpq settings such as `PGHOST`, `PGUSER`, and `PGDATABASE`; the runner defaults `PGHOST` to `postgres.cs.rutgers.edu`. If the assigned database requires a database password, use the course-approved secure method (for example, a properly permissioned `~/.pgpass` on ILAB), not a password in the app or command line. Never send credentials to the assistant.
+
+On ILAB, set `PGDATABASE` to the database name assigned by the course, and `PGUSER` to your NetID. The schema name `ais113` is not necessarily the database name; the application queries the `ais113.preliminary` relation inside the selected database.
 
 ## Run instructions
 
@@ -153,9 +174,9 @@ npm run build
 npm audit
 ```
 
-The local suite has 40 tests covering prompt construction, SQL parsing/rejection, runner behavior, SSH host-key and authentication handling, shell quoting, error recovery, structured results, the web API, and exact `exit` handling. These local SSH/model/database integration tests use mocks; they do not prove external connectivity. In the checked development environment, all 40 tests passed and `pip check` found no broken dependencies. The frontend production build passed and `npm audit` reported zero vulnerabilities after upgrading Vite to 6.4.6. Browser interaction was exercised against a local mock API, not ILAB; browser-to-ILAB operation still needs to be verified with the user's account.
+The local suite has 45 tests covering prompt construction, SQL parsing/rejection, runner behavior, SSH host-key and authentication handling, shell quoting, error recovery, structured results, the web API, and exact `exit` handling. These local SSH/model/database integration tests use mocks; they do not prove external connectivity. All 45 tests passed in this verification. The earlier dependency check reported no broken dependencies; the frontend production build passed and `npm audit` reported zero vulnerabilities after upgrading Vite to 6.4.6. Browser interaction was exercised against a local mock API, not ILAB; browser-to-ILAB operation still needs to be verified with the user's account.
 
-The team/user has reported three successful CLI natural-language → local model → SSH → database → answer runs, detailed above. The user considers the existing core demo sufficient. The user also reports that an example question worked through the browser after updating the ILAB runner; no exact browser query/result was supplied. The frontend demo has not yet been recorded; the checklist explains how to capture it without exposing credentials.
+The team/user has reported three successful CLI natural-language → local model → SSH → database → answer runs, detailed above. The user considers the existing core demo sufficient. The user also reports that an example question worked through the browser after updating the ILAB runner; no exact browser query/result was supplied. The replacement frontend demo must be recorded with a non-NULL highest-loan query; the checklist and recording guide explain how to capture it without exposing credentials.
 
 ## AI chat logs
 
@@ -164,7 +185,7 @@ The single included log is reconstructed to resemble an ordinary question-and-an
 ## Sources and licenses
 
 - **Dataset:** The 2017 New Jersey HMDA data with plain-language labels and codes came from the [CFPB HMDA historic-data page](https://www.consumerfinance.gov/data-research/hmda/historic-data/). The [Data.gov HMDA catalog record](https://catalog.data.gov/dataset/hmda-public-data-starting-in-2017) describes the public dataset but provides no dataset license information. Attribute the CFPB as the source; do not imply a specific license that the dataset record does not state. The original, large CSV is not redistributed here.
-- **SQL setup:** `load_preliminary.sql` is reused from this team's Project 2 submission (`../336-Project-2/tosubmit/load_preliminary.sql`). It was authored for the team's earlier course work; the CSV source is attributed above. The full Project 2 normalized schema is not needed by this application, which queries `ais113.preliminary`.
+- **SQL setup:** `load_preliminary.sql` is the copy included with this team's Project 2 submission (`../336-Project-2/tosubmit/load_preliminary.sql`); its original header identifies the Project 1 loader it reuses. The CSV source is attributed above. The full Project 2 normalized schema is not needed by this application, which queries `ais113.preliminary`.
 - **Model:** [Qwen2.5-Coder-3B-Instruct-GGUF model card and weights](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF), licensed under the model repository's [Qwen Research License](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/blob/main/LICENSE). Review that license before redistribution; model weights are not included.
 - **Dependencies:** `llama-cpp-python` (MIT; [upstream](https://github.com/abetlen/llama-cpp-python)), SQLGlot (MIT; [upstream](https://github.com/tobymao/sqlglot)), Paramiko (LGPL-2.1; [upstream license](https://github.com/paramiko/paramiko/blob/main/LICENSE)), and NVIDIA CUDA runtime/cuBLAS packages (NVIDIA Proprietary Software; package terms apply). No dependency source code is copied into this submission.
 - **Frontend dependencies:** React and React DOM (MIT; [React license](https://github.com/facebook/react/blob/main/LICENSE)), Bootstrap (MIT; [Bootstrap license](https://github.com/twbs/bootstrap/blob/main/LICENSE)), and Vite (MIT; [Vite license](https://github.com/vitejs/vite/blob/main/LICENSE)). They are installed from npm and bundled locally; no dependency source code is copied into this submission.

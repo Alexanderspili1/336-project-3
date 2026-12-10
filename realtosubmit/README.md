@@ -1,6 +1,6 @@
 # HMDA Natural-Language Assistant
 
-This folder is flattened for Canvas upload. Restore files named `frontend__...` under `frontend/` before building or running the frontend; each `__` represents a directory separator.
+This folder is flattened for Canvas upload. Restore files named `frontend__...` under `frontend/` before building or running the frontend; each `__` represents a directory separator. The editable source and built frontend assets are both included.
 
 ## Team
 
@@ -15,7 +15,7 @@ We are Alexander Spiliotopoulos (`ais113`), Jake Giacone (`jpg258`), Ashar Zaide
 
 ## Install and run
 
-Requires Python 3.11. On Windows, from this folder:
+Requires Python 3.11, Node.js/npm for the frontend, and a local Qwen GGUF model. On Windows with a supported NVIDIA CUDA 12.4 runtime, from this folder:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -23,13 +23,33 @@ py -3.11 -m venv .venv
 python -m pip install -r .\requirements-windows-cuda.txt
 ```
 
+For Windows CPU-only, use the base requirements instead of the CUDA-specific file:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r .\requirements.txt
+```
+
+For Linux or macOS CPU-only setup, install Python 3.11 and a C++ compiler with CMake so pip can build `llama-cpp-python` if no compatible wheel is available:
+
+```sh
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+Only the Windows CUDA setup was exercised by the team; CPU and macOS/Linux instructions are provided but are not claimed as tested. Download the Qwen2.5-Coder-3B-Instruct Q5_K_M GGUF model separately. Use the default cache path described in the README or set `QWEN_GGUF_PATH`.
+
 Verify the ILAB host key through a trusted Rutgers source, then copy the query runner:
 
 ```powershell
 scp .\ilab_script.py <NetID>@ilab.cs.rutgers.edu:~/ilab_script.py
 ```
 
-On ILAB, set `PGHOST=postgres.cs.rutgers.edu`, `PGUSER`, and `PGDATABASE` to the course-provided values. Configure any database password through an approved protected method (for example, `~/.pgpass`), not in source or command arguments:
+On ILAB, set `PGHOST=postgres.cs.rutgers.edu`, `PGUSER` to your NetID, and `PGDATABASE` to the database name assigned by the course. The schema name `ais113` is not necessarily the database name; the application queries `ais113.preliminary` inside the selected database. Configure any database password through an approved protected method (for example, `~/.pgpass`), not in source or command arguments:
 
 ```sh
 python3 ~/ilab_script.py 'SELECT 1 AS test'
@@ -51,6 +71,7 @@ Do not put credentials in source files or command-line arguments. The query sche
 
 ## Included records and attribution
 
-We included `demo.mp4`, `extracreditdemo.mp4`, and the consolidated reconstructed chat log, `ai_chat_logs__project-3.txt`.
+The folder includes the core-project recording `demo.mp4`, the frontend extra-credit recording `extracreditdemo.mp4`, and the chat log `ai_chat_logs_project-3.txt`.
 
-We reused `load_preliminary.sql` from our Project 2. The 2017 New Jersey HMDA dataset is from the [CFPB](https://www.consumerfinance.gov/data-research/hmda/historic-data/); its data page does not specify a license. The model is distributed under the [Qwen Research License](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/blob/main/LICENSE). Python and frontend dependencies are listed in the requirements files and npm package manifest; we did not copy dependency source code into this submission.
+`load_preliminary.sql` is the copy included with our Project 2 submission; its original header identifies the Project 1 loader it reuses. The 2017 New Jersey HMDA dataset is from the [CFPB](https://www.consumerfinance.gov/data-research/hmda/historic-data/); its data page does not specify a license. The model is distributed under the [Qwen Research License](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/blob/main/LICENSE). Python and frontend dependencies are listed in the requirements files and npm package manifest; we did not copy dependency source code into this submission.
+

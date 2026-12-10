@@ -26,6 +26,7 @@ from database_llm import (
     generate_sql,
     load_model,
     load_schema_prompt,
+    summarize_result_rows,
 )
 
 
@@ -44,7 +45,8 @@ def process_web_question(model: Any, schema_prompt: str, ssh_client: Any, questi
 
     _raw_response, sql = generate_sql(model, schema_prompt, question)
     result = execute_remote_query_data(ssh_client, sql)
-    answer = generate_answer(model, question, sql, result["display"])
+    summary_results = summarize_result_rows(result["columns"], result["rows"])
+    answer = generate_answer(model, question, sql, summary_results)
     return {
         "question": question,
         "sql": sql,

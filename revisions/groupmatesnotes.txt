@@ -1,0 +1,12 @@
+re's one you can paste in the group chat:
+Hey guys, I had Claude check our Project 3 submission against the rubric:
+    2    Grader access (-2): Our queries only hit ais113.preliminary, and other users may not have permission to read it. Alexander, can you grant read access? I'll send you the two commands. The README also needs the database name and Mac/Linux/CPU install steps, since it only covers Windows with NVIDIA right now.
+    3    Extra credit video: The "25 highest loan amounts" query shows NULL loan amounts, so the answer is wrong on camera. We need to fix the prompt and re-record.
+    4    SQL extraction: It fails if the model puts any text around the SQL. I have a small fix for database_llm.py.
+Should fix
+    •    Add more columns to the prompt (county, loan type, race, etc.). The grader runs 5 queries and we need 3 to work.
+    •    Make the question box wider before we re-record.
+    •    Ask the professor if using just one table is OK, since the spec says "many tables".
+    •    Limit how many rows go to the summary step, because big results will overflow the model.
+    •    README says the SQL file is from Project 2, but the file itself says Project 1.
+Claude couldn't run the model or connect to ILAB, so we should do one full test ourselves after the fixes. Who wants to take what?

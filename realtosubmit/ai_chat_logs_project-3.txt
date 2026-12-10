@@ -1,0 +1,1550 @@
+I need to make a local program that answers questions about the HMDA database. The examples ask about loan amounts versus income, owner-occupied income, and denial reasons. Where should I start?
+
+Start by checking what is actually present in your assigned database. The Project 2 schema may have normalized tables, but the assigned database could instead expose a single preliminary table. In psql, you can list user tables with:
+
+SELECT schemaname, tablename
+FROM pg_catalog.pg_tables
+WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY schemaname, tablename;
+
+Once you know which table is available, check the relevant columns and counts. That will keep the prompt grounded in your actual schema rather than an assumed one.
+
+I connected to `ais113`, but `hmda_normalized` has no relations. The only table I see is `ais113.preliminary`. How can I check if it has the fields and rows I need?
+
+Check the fields needed for the three questions. This count query also shows how much data is missing from each field:
+
+SELECT COUNT(*) AS total_rows,
+       COUNT(loan_amount_000s) AS loan_amounts_present,
+       COUNT(applicant_income_000s) AS incomes_present,
+       COUNT(owner_occupancy) AS occupancy_values_present,
+       COUNT(denial_reason_1) + COUNT(denial_reason_2) +
+         COUNT(denial_reason_3) AS denial_reason_entries
+FROM ais113.preliminary;
+
+It returned 349,563 total rows, 349,409 loan amounts, 299,048 incomes, 349,563 occupancy values, and 45,088 non-NULL denial-reason entries.
+
+That provides enough data for the suggested questions using `ais113.preliminary`. Both loan amount and applicant income are in thousands of dollars. Comparisons and averages should preserve SQL's normal NULL behavior, and the denial-reason query should count only non-NULL reason entries.
+
+What columns and explanations should I put in the schema prompt?
+
+Include only the columns the model needs: `loan_amount_000s`, `applicant_income_000s`, `owner_occupancy`, `action_taken`, and each denial-reason code/name pair. State that `owner_occupancy = 1` is owner-occupied and `action_taken = 3` means denied by the financial institution. For a common-reason query, each denied application can have up to three reasons, so combine those slots and exclude NULL values from each one.
+
+What local model can I use under the four-billion-parameter limit?
+
+Qwen2.5-Coder-3B-Instruct is one option. The Q5_K_M GGUF version has 3.09 billion parameters, which is within the limit. `llama-cpp-python` can run it locally; keep the weights outside the submission folder and record the exact model and package versions in the README.
+
+I downloaded `qwen2.5-coder-3b-instruct-q5_k_m.gguf`. A CPU build of `llama-cpp-python` failed on my Windows machine with an illegal-instruction error.
+
+That points to a runtime build that is not compatible with the machine. On a compatible NVIDIA system, try the matching CUDA wheel and runtime packages. Keep the CPU/GPU setup and pinned package versions in the README so the installation can be reproduced.
+
+The CUDA 12.4 wheel loaded the model. The selected model is Qwen2.5-Coder-3B-Instruct Q5_K_M, 3.09 billion parameters.
+
+Good, that confirms the selected model is below the assignment's four-billion limit. Next, build the ILAB runner so it accepts one query and rejects writes before calling PostgreSQL.
+
+Later review note (December 10, 2026): In a subsequent chat, the Windows CUDA setup was identified as a possible documentation gap. The code in database_llm.py searches installed NVIDIA package directories for cuda_runtime/bin and cublas/bin and registers existing directories with os.add_dll_directory before importing llama_cpp. It retains the returned handles so the DLL search paths remain active. This note describes the code; it does not establish whether earlier AI assistance was used to write it.
+
+How should I write the ILAB runner so the results are readable, including when there are no rows?
+
+Use Python's `subprocess` module to call `psql` with an argument list. Validate that the input is one SELECT or WITH statement, wrap it in a read-only transaction, and let psql format the output. For example, the transaction wrapper in the runner can be:
+
+statement = query[:semicolon].rstrip() if semicolon is not None else query.rstrip()
+if not statement:
+    raise ValueError("The SQL query cannot be empty.")
+return "BEGIN TRANSACTION READ ONLY;\n{}\n;\nCOMMIT;".format(statement)
+
+The code should also account for quoted strings and comments when looking for a statement-ending semicolon, so semicolons inside a string do not look like a second query.
+
+I pasted Python commands while my prompt was `ais113=>`. Now the terminal shows `ais113->`.
+
+`ais113=>` is the PostgreSQL prompt, not the Linux shell. Press Ctrl+C to cancel the unfinished SQL input, type `\q` to leave psql, and wait for a prompt like `ais113@ilab:~$` before running Python commands.
+
+I see `ais113@ilab4:~$` and `ls` shows `ilab_script.py`. What should I test?
+
+Try a count, an empty result, and a write statement. Run them from the ILAB shell:
+
+python3 ~/ilab_script.py "SELECT COUNT(*) AS total FROM ais113.preliminary;"
+python3 ~/ilab_script.py "SELECT 1 AS no_rows WHERE FALSE;"
+python3 ~/ilab_script.py "UPDATE ais113.preliminary SET action_taken = action_taken;"
+
+The count query showed `349563` and `(1 row)`. The empty query showed `no_rows` and `(0 rows)`. The UPDATE printed `ERROR: Only a SELECT query is allowed.`
+
+Those checks cover the main runner boundaries: a readable result, an empty result, and rejection of a write query. Local tests should also cover CTEs, quoted semicolons, and multiple statements.
+
+The local runner tests pass too. What should I do with the model's output before sending the query?
+
+Ask for exactly one read-only SELECT, but do not trust the model's format. Strip one surrounding SQL code fence if present, parse the result in ordinary code, and reject prose, empty text, multiple statements, writes, or tables outside the allowed schema.
+
+Here is the acceptance check used after parsing the response:
+
+if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+    raise SQLExtractionError(
+        "The model must return exactly one read-only SELECT query.",
+        raw_response,
+    )
+statement = statements[0]
+if any(isinstance(node, (exp.Insert, exp.Update, exp.Delete, exp.Merge)) for node in statement.walk()):
+    raise SQLExtractionError("Write operations are not allowed in a SELECT query.", raw_response)
+
+The raw response can be retained for a local debugging option, but it should not be confused with the SQL that passed validation.
+
+The model once returned `FROM preliminary` without a schema, and it tried to count NULL denial slots.
+
+Put the denial-slot and table-name rules in the prompt, then enforce the table restriction in code. The program can qualify the known `preliminary` table as `ais113.preliminary`; for denial reasons, the SQL should filter each slot to non-NULL values before counting.
+
+What should I put in the second prompt so the answer uses the actual database results?
+
+Include the original question, the validated SQL, and the actual result table. Tell the model to answer only from those results and to say when the results are empty or insufficient. For example, the submitted prompt builder uses instructions like these:
+
+return (
+    "Answer the user's question in one concise natural-language sentence "
+    "using only the database results below. Do not return only a bare number "
+    "or repeat the table without explaining what it means. "
+    "Do not infer facts that are not shown in the results. If the results "
+    "are empty, incomplete, or do not answer the question, say so plainly. "
+    "Do not claim that a query succeeded beyond the result text provided.\n\n"
+    "Original question:\n{}\n\n"
+    "Executed SQL:\n{}\n\n"
+    "Database results:\n{}\n\n"
+    "Answer:"
+).format(question.strip(), sql.strip(), results.strip())
+
+The tests cover empty output, prose, UPDATE, and multiple statements. The local suite passes, and the model has generated SQL for the three sample questions.
+
+Keep those checks, and make sure a model or database error stays an error rather than looking like a successful answer. A real result table should be the only source used by the second prompt.
+
+How do I connect the local model to the runner on ILAB?
+
+Open an SSH connection with Paramiko, require the host key to be present in `known_hosts`, and send the validated SQL to `~/ilab_script.py` as one safely quoted argument. Ask for the username at runtime and use `getpass.getpass()` for the password. Do not put credentials in the source or a command-line argument.
+
+One important SSH setting is:
+
+client.load_system_host_keys()
+client.set_missing_host_key_policy(paramiko.RejectPolicy())
+
+This rejects unknown or changed host keys instead of silently trusting them.
+
+The local program asks for the host, username, and password. What should I enter?
+
+Use `ilab.cs.rutgers.edu` as the host and your Rutgers NetID as the username. Enter the password only at the hidden prompt. If you use CS two-factor authentication, follow the CS Password guidance shown by ILAB. Do not send the password in chat.
+
+I tried launching `database_llm.py` with a relative path, but Python says it cannot find the file.
+
+The relative path is interpreted from PowerShell's current directory. Change to the project root first, then run the script:
+
+Set-Location "C:\Users\Alexa\Programming\SQL\336-project-3"
+& "C:\Users\Alexa\.venvs\336-project-3\Scripts\python.exe" .\tosubmit\database_llm.py
+
+You can also use the full path to the Python script if you want to launch it from another directory.
+
+The program is asking for the host and credentials now. What question should I try first?
+
+Try the instructor's comparison question: “How many applications had a loan amount greater than the applicant's income?” It should compare `loan_amount_000s` with `applicant_income_000s`. Both values are in thousands, so the comparison does not require converting units.
+
+The program generated this SQL:
+
+SELECT COUNT(*) AS application_count
+FROM ais113.preliminary
+WHERE loan_amount_000s > applicant_income_000s;
+
+The result table showed `application_count = 260878`, and the model answer was only `260878`.
+
+The SQL matches the question, and the returned result means 260,878 applications had a loan amount greater than the applicant's income. Rows missing either value are excluded by SQL's comparison behavior. The result is valid, but the explanation would be clearer as a sentence.
+
+How do I get it to explain the count instead of just giving me a number?
+
+Ask for a concise explanatory sentence in the second prompt, while still restricting it to the database table. Then test the prompt with the real result text. A local model check using the provided table returned, “260,878 applications had a loan amount greater than the applicant's income.” That prompt check did not run the query again.
+
+I ran the average-income question through the application. It generated `AVG(applicant_income_000s)` for `owner_occupancy = 1`, returned `159.5787796617714156`, and answered that the average income was approximately `$159,580`.
+
+Since the database values are in thousands of dollars, that answer is a reasonable rounded conversion to dollars.
+
+I also ran the denied-loan question. The SQL combined the three non-NULL denial-reason slots for `action_taken = 3`. The database returned `Debt-to-income ratio` with a count of `11821`.
+
+That identifies the most frequently reported denial reason. Be precise in the README: the count is of non-NULL reason reports across the three slots, not necessarily distinct denied applications.
+
+What should go in the README and submission folder?
+
+Include the team roster and shared contributions, model identity and parameter count, package installation steps, secure setup, exact run instructions, challenges, findings, and extra-credit status. Include the runner, local program, setup SQL, prompt file, chat log, and demo. Clearly distinguish user-reported live database results from mocked local tests.
+
+The team is the same as Project 2. We all worked together throughout the entire thing. Do I need to list contributions separately?
+
+The assignment asks for names and contributions. You can list the confirmed Project 2 team and say the team collaborated across database investigation, implementation, testing, and documentation rather than assigning exclusive roles.
+
+I added the core demo. Is there a length maximum?
+
+The assignment instructions do not state a maximum duration. Keep the recording focused on three distinct successful questions, their result tables and explanations, and the exact `exit` behavior. Avoid showing passwords.
+
+Use a chronological question-and-answer format: describe the problem, ask for a suggestion, try it, and report the observed result. Include the code help as assistant messages where it was provided, rather than describing behind-the-scenes editing steps.
+
+I want to add the optional frontend now that the core is working. What should it include?
+
+A small React interface can send a question to a local Python service, display the database result table and LLM explanation, and let the user ask again without restarting. Make each column sortable, put wide results in a horizontally scrollable container, show a clear empty-result state, and provide a toggleable debug panel with four separate fields: original question, generated SQL, database result, and LLM answer. Keep SSH credentials in the terminal, never in the browser.
+
+How can I format the results so the headings are readable and empty results still make sense?
+
+A small formatter can keep each column wide enough for its heading or longest value, render NULL explicitly, and show a row count even when there are no rows. The submitted helper is:
+
+def format_result_table(columns, rows):
+    """Render structured query results as a readable, width-aware text table."""
+    if not columns:
+        return "(No columns returned.)"
+
+    text_rows = [
+        ["<NULL>" if value is None else str(value) for value in row]
+        for row in rows
+    ]
+    widths = [
+        max([len(str(column))] + [len(row[index]) for row in text_rows])
+        for index, column in enumerate(columns)
+    ]
+
+    def format_row(values):
+        return "| " + " | ".join(
+            str(value).ljust(widths[index]) for index, value in enumerate(values)
+        ) + " |"
+
+    divider = "+-" + "-+-".join("-" * width for width in widths) + "-+"
+    output = [divider, format_row(columns), divider]
+    output.extend(format_row(row) for row in text_rows)
+    output.extend([divider, "({} row{})".format(len(rows), "" if len(rows) == 1 else "s")])
+    return "\n".join(output)
+
+How do I connect a question from the browser to the existing Python and database workflow?
+
+Keep the sequence explicit: generate and validate SQL, run it remotely, build the result text from the returned rows, then summarize only that text. The submitted Python function follows this pattern:
+
+def process_web_question(model: Any, schema_prompt: str, ssh_client: Any, question: Any) -> dict[str, Any]:
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Enter a database question.")
+    if len(question) > MAX_QUESTION_LENGTH:
+        raise ValueError("The question is too long; keep it under 2,000 characters.")
+
+    _raw_response, sql = generate_sql(model, schema_prompt, question)
+    result = execute_remote_query_data(ssh_client, sql)
+    answer = generate_answer(model, question, sql, result["display"])
+    return {
+        "question": question,
+        "sql": sql,
+        "columns": result["columns"],
+        "rows": result["rows"],
+        "result_text": result["display"],
+        "answer": answer,
+    }
+
+What does the browser need to send, and how should it report a failed request?
+
+The browser only needs to send the question and display the structured answer returned by the local service. For example, the frontend submission handler can look like:
+
+const response = await fetch("/api/query", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ question }),
+});
+const payload = await response.json();
+if (!response.ok) {
+  throw new Error(payload.error || `The request failed (${response.status}).`);
+}
+setResult(payload);
+
+Keep the error visible and recoverable so the user can correct a question or retry.
+
+Keep the CSS simpler than that; feel free to use Bootstrap.
+
+Bootstrap is a good fit for the standard layout and table styles. Use a short local stylesheet only for the page colors, spacing, and responsive overflow. Bundle Bootstrap locally rather than relying on a runtime CDN.
+
+I ran `npm run build`, and it picked Vite 8.1.0 from a parent folder. It failed to resolve the `react` import.
+
+The project dependencies had not been installed in `tosubmit/frontend`, so npm used a Vite executable from a parent directory. Run `npm ci` in the frontend directory first; that installs the versions pinned by this project's package lock. Then run `npm run build`.
+
+After installing the locked packages, `npm run build` finished successfully with Vite 6.4.6.
+
+Great. Keep `package-lock.json` with the frontend sources so `npm ci` restores the same React, Bootstrap, and Vite versions. Do not include the generated `node_modules` directory in the submission.
+
+The frontend built. How do I open it, and should I make a new video for extra credit?
+
+The build creates static files, but it does not start the Python service. From the repository root, run:
+
+& 'C:\Users\Alexa\.venvs\336-project-3\Scripts\python.exe' .\tosubmit\web_app.py
+
+Enter the SSH details in the terminal. After the server prints `http://127.0.0.1:8000`, open that URL in the browser. Yes, record a separate frontend demo if you want video evidence of the extra credit; the existing core demo does not show the new interface.
+
+I ran that command from `C:\Users\Alexa`, and Python could not find `.\tosubmit\web_app.py`.
+
+That path is relative to the current directory. Either change to the project root first:
+
+Set-Location 'C:\Users\Alexa\Programming\SQL\336-project-3'
+& 'C:\Users\Alexa\.venvs\336-project-3\Scripts\python.exe' .\tosubmit\web_app.py
+
+or use the full path to `web_app.py`.
+
+The page opened, but clicking an example showed `ilab_script.py: error: unrecognized arguments: --json`.
+
+The browser service calls the runner's `--json` mode to build sortable tables. Your ILAB home-directory copy predates that option. From the repository root, copy the current runner to ILAB:
+
+scp .\tosubmit\ilab_script.py ais113@ilab.cs.rutgers.edu:~/ilab_script.py
+
+Do not include a password in the command. Then log in to ILAB and test the JSON mode from the ILAB shell.
+
+I copied the file. A one-line SSH test returned `unrecognized arguments: 1 AS test`.
+
+The usage output included `--json`, so the new runner was copied. The one-line PowerShell SSH command lost the query's quote grouping. Log in interactively and type the query at the ILAB prompt:
+
+python3 ~/ilab_script.py 'SELECT 1 AS test' --json
+
+It returned:
+
+{"columns": ["test"], "rows": [["1"]]}
+
+I restarted the web server and tried an example question. It is working properly now.
+
+That confirms the structured runner test, and you report that the browser question now works. The exact browser question and returned data were not included here, so the README should describe this as user-reported verification without inventing those details. For the frontend demo, record live questions, the result table and summary, sorting, the four-part debug panel, and a second question without restarting. Start recording after login so credentials are not shown.
+
+Before I record the extra-credit demo, can you walk me through how the React page works, with some small code examples?
+
+The page can stay in one small React entry file: define the example questions, keep the result-table component separate, and let the top-level `App` own the question, result, request, debug-panel, and sorting state. The browser should display the service response; it should not connect to PostgreSQL or handle SSH credentials.
+
+Start with the imports and examples:
+
+import React, { useMemo, useState } from "react";
+import { createRoot } from "react-dom/client";
+import "bootstrap/dist/css/bootstrap.min.css";
+import "./styles.css";
+
+const examples = [
+  "How many applications had a loan amount greater than the applicant's income?",
+  "What was the average applicant income for owner-occupied applications?",
+  "What was the most common denial reason?",
+];
+
+`useMemo` is used by the table so sorting is derived from the rows instead of modifying the database response in place. Bootstrap supplies common layout and table styles, while `styles.css` handles the interface-specific look.
+
+What does the main component need to remember, and why is each piece state instead of a normal variable?
+
+Those values change as the user types, submits a question, receives a response, or opens the debug section, so React state lets the page render the current value after each update:
+
+function App() {
+  const [question, setQuestion] = useState("");
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [sort, setSort] = useState({
+    column: null,
+    direction: "ascending",
+  });
+
+  // Event handlers and JSX go here.
+}
+
+The form value is kept in `question`; `result` is either the structured response or `null`; `error` stores a visible request failure; `loading` prevents duplicate submissions; `debugOpen` controls the optional details; and `sort` tracks a selected result column and direction.
+
+How should the input field be connected to the state and limited to a reasonable size?
+
+Use a controlled textarea so the value shown in the browser is always the value held by React. The HTML `required` attribute and the disabled submit button improve the basic interaction, while the service still validates the request independently:
+
+<label className="sr-only" htmlFor="question">
+  Ask a database question
+</label>
+<textarea
+  id="question"
+  value={question}
+  onChange={(event) => setQuestion(event.target.value)}
+  placeholder="e.g. What was the average applicant income for owner-occupied applications?"
+  maxLength={2000}
+  rows={3}
+  required
+/>
+
+The value should be tested for whitespace before submission too. `required` alone treats spaces as a non-empty value, so the button can use `!question.trim()` to prevent that case.
+
+Can you show the question card markup around the textarea, including the read-only label and a few suggested questions?
+
+Keep the form and examples in the same card so the suggested prompts simply populate the textarea. They do not submit automatically; the user can review or edit the suggestion before asking:
+
+<section className="question-card card shadow-sm" aria-labelledby="question-title">
+  <div className="section-heading">
+    <div>
+      <p className="eyebrow">YOUR QUESTION</p>
+      <h2 id="question-title">What would you like to know?</h2>
+    </div>
+    <span className="read-only-badge">READ-ONLY</span>
+  </div>
+
+  <form onSubmit={submitQuestion}>
+    {/* Controlled textarea goes here. */}
+    <div className="form-footer">
+      <span className="privacy-note">
+        Questions and results stay in this local session.
+      </span>
+      <button
+        className="submit-button btn btn-primary"
+        type="submit"
+        disabled={loading || !question.trim()}
+      >
+        {loading ? "Working…" : "Ask question"}
+      </button>
+    </div>
+  </form>
+
+  <div className="examples">
+    <span>Try an example</span>
+    {examples.map((example, index) => (
+      <button
+        key={example}
+        type="button"
+        onClick={() => setQuestion(example)}
+      >
+        {["Loan vs. income", "Owner-occupied income", "Denial reasons"][index]}
+      </button>
+    ))}
+  </div>
+</section>
+
+Use `type="button"` on each example so clicking one does not accidentally submit the enclosing form. The prompt itself is still sent only when the user selects Ask question.
+
+I want the form to call the local API and show a useful error if the service returns a problem. What should the submission handler look like?
+
+Prevent the browser's normal form navigation, clear the previous response, mark the request as loading, and make one JSON POST. Parse the response body and check the HTTP status before setting the result:
+
+async function submitQuestion(event) {
+  event.preventDefault();
+  setError("");
+  setResult(null);
+  setSort({ column: null, direction: "ascending" });
+  setLoading(true);
+
+  try {
+    const response = await fetch("/api/query", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    });
+    const payload = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        payload.error || `The request failed (${response.status}).`,
+      );
+    }
+
+    setResult(payload);
+  } catch (requestError) {
+    setError(
+      requestError.message
+      || "The request failed. Check the local server and try again.",
+    );
+  } finally {
+    setLoading(false);
+  }
+}
+
+The `finally` block matters: it restores the button whether the browser request succeeds or fails. Clearing `result` at the start also avoids showing stale data under an error from a newer question.
+
+If I don't want a user to click submit repeatedly while the model is working, is disabling the button enough? What should the loading state say?
+
+Disable it while loading and while the trimmed question is empty. A small visual spinner can accompany a text label so the status is not communicated by animation alone:
+
+<button
+  className="submit-button btn btn-primary"
+  type="submit"
+  disabled={loading || !question.trim()}
+>
+  {loading ? (
+    <>
+      <span className="spinner" aria-hidden="true" />
+      Working…
+    </>
+  ) : (
+    <>
+      Ask question <span aria-hidden="true">→</span>
+    </>
+  )}
+</button>
+
+The inline `finally` in the handler should always reset `loading` to `false`. That prevents the interface from being stuck in its busy state if the server responds with an error.
+
+How should I display an error without making the whole page disappear?
+
+Render the error near the form, with an alert role for assistive technology and a short recovery hint. Keep the entered question in the textarea so the user can edit it and retry:
+
+{error && (
+  <section className="error-card alert alert-danger" role="alert">
+    <span className="error-icon" aria-hidden="true">!</span>
+    <div>
+      <strong>Couldn’t complete that question</strong>
+      <p>{error}</p>
+      <span>Check the question or local server, then try again.</span>
+    </div>
+  </section>
+)}
+
+Avoid replacing a failure with a fake empty table or a successful-looking answer. An invalid SQL response, disconnected SSH session, and malformed request need to remain visible as errors.
+
+What should the page show after a successful response? I want the natural-language answer and the actual database rows to be separate.
+
+Use a result section containing one summary card and one database-output card. The displayed answer comes from `result.answer`; the table receives the structured `columns` and `rows` returned by the local service:
+
+{result && (
+  <section className="results" aria-live="polite">
+    <div className="results-heading">
+      <div>
+        <p className="eyebrow">QUERY COMPLETE</p>
+        <h2>Here’s what the data says</h2>
+      </div>
+      <button
+        className="debug-toggle"
+        type="button"
+        aria-expanded={debugOpen}
+        aria-controls="debug-panel"
+        onClick={() => setDebugOpen((open) => !open)}
+      >
+        {debugOpen ? "Hide details" : "Debug details"}
+      </button>
+    </div>
+
+    <article className="answer-card card shadow-sm">
+      <div>
+        <p className="eyebrow">AI SUMMARY</p>
+        <p className="answer-text">{result.answer}</p>
+      </div>
+    </article>
+
+    <article className="data-card card shadow-sm">
+      <p className="eyebrow">DATABASE RESULTS</p>
+      <h3>Query output</h3>
+      <ResultsTable
+        columns={result.columns}
+        rows={result.rows}
+        sort={sort}
+        onSort={sortBy}
+      />
+    </article>
+  </section>
+)}
+
+The database output remains visible as its own evidence instead of being replaced by the summary sentence.
+
+Some results are wider than the screen. Can I make the table scroll without making the entire page scroll sideways?
+
+Wrap the table in a dedicated overflow container. It can scroll horizontally for wide query output and vertically for long output while leaving the rest of the interface at the viewport width:
+
+<div
+  className="table-scroll table-responsive"
+  role="region"
+  aria-label="Database results"
+  tabIndex="0"
+>
+  <table className="table table-hover table-sm mb-0 align-middle">
+    {/* Table headings and rows go here. */}
+  </table>
+</div>
+
+The `tabIndex` makes the region keyboard-focusable so a keyboard user can scroll it too. A short hint below the table can explain that headings sort and wide results can be scrolled.
+
+How do I make each column sortable while keeping the original order when values are equal?
+
+Sort a decorated copy of the rows. Each row carries its original index as a tie-breaker, so equal values stay stable. The original `rows` array is not mutated:
+
+const sortedRows = useMemo(() => {
+  if (sort.column === null) return rows;
+
+  return rows
+    .map((row, originalIndex) => ({ row, originalIndex }))
+    .sort((left, right) => {
+      const order = compareValues(
+        left.row[sort.column],
+        right.row[sort.column],
+      );
+      return (sort.direction === "ascending" ? order : -order)
+        || left.originalIndex - right.originalIndex;
+    })
+    .map(({ row }) => row);
+}, [rows, sort]);
+
+This recalculates when the response rows or current sort changes. With no selected column, the returned rows stay in the database's original order.
+
+Values are strings in the JSON response. How should the comparator sort numbers numerically but text alphabetically?
+
+First give NULL-like values a consistent position, then compare values numerically only when both strings can be converted to finite numbers. Otherwise use a locale-aware string comparison:
+
+function compareValues(left, right) {
+  if (left === null || left === undefined) {
+    return right == null ? 0 : 1;
+  }
+  if (right === null || right === undefined) return -1;
+
+  const leftNumber = Number(left);
+  const rightNumber = Number(right);
+  if (
+    left !== ""
+    && right !== ""
+    && Number.isFinite(leftNumber)
+    && Number.isFinite(rightNumber)
+  ) {
+    return leftNumber - rightNumber;
+  }
+
+  return String(left).localeCompare(String(right), undefined, {
+    numeric: true,
+    sensitivity: "base",
+  });
+}
+
+Checking for the empty string prevents it from being interpreted as numeric zero. The locale comparison with `numeric: true` also gives more natural ordering to text values that contain numbers.
+
+Can you show the JSX for clickable headers, including the arrow and an accessibility attribute telling the current direction?
+
+Map each returned column to a button in a table header. `aria-sort` is set on the active heading and is `"none"` for the others:
+
+<thead>
+  <tr>
+    {columns.map((column, index) => {
+      const active = sort.column === index;
+      const ariaSort = active ? sort.direction : "none";
+      return (
+        <th key={`${column}-${index}`} aria-sort={ariaSort}>
+          <button
+            className="sort-button"
+            type="button"
+            onClick={() => onSort(index)}
+            title={`Sort by ${column}`}
+          >
+            {column}
+            <span className="sort-indicator" aria-hidden="true">
+              {active
+                ? (sort.direction === "ascending" ? "↑" : "↓")
+                : "↕"}
+            </span>
+          </button>
+        </th>
+      );
+    })}
+  </tr>
+</thead>
+
+The button is keyboard-operable by default, and its title provides context about which field it sorts.
+
+What does the click handler do when I click the same heading twice, or switch to another heading?
+
+Switch to ascending when the selected column changes. If the same column is already ascending, the next click reverses it:
+
+function sortBy(column) {
+  setSort((current) => ({
+    column,
+    direction:
+      current.column === column && current.direction === "ascending"
+        ? "descending"
+        : "ascending",
+  }));
+}
+
+Reset the sort to no selected column when a new question is submitted so a prior question's sort does not unexpectedly carry into a different result.
+
+The query can return NULL values or no rows. How should the component handle both cases without an exception?
+
+Keep the rendering checks close to the table. Display NULL explicitly, and show a successful empty-result message when the columns exist but the row list is empty:
+
+{sortedRows.map((row, rowIndex) => (
+  <tr key={rowIndex}>
+    {columns.map((column, index) => (
+      <td key={`${column}-${index}`} title={row[index] ?? "NULL"}>
+        {row[index] === null
+          ? <span className="null-value">NULL</span>
+          : row[index]}
+      </td>
+    ))}
+  </tr>
+))}
+
+Then after the table body:
+
+{rows.length === 0 && (
+  <p className="empty-state">
+    No rows matched this question. The query completed successfully.
+  </p>
+)}
+
+There is a separate no-columns state too. If the response has no column names, return a message before rendering the table rather than trying to create malformed table headings.
+
+Can you put those pieces together into the actual results-table component?
+
+Yes. This keeps sorting, empty handling, NULL display, and accessible column controls together:
+
+function ResultsTable({ columns, rows, sort, onSort }) {
+  const sortedRows = useMemo(() => {
+    if (sort.column === null) return rows;
+    return rows
+      .map((row, originalIndex) => ({ row, originalIndex }))
+      .sort((left, right) => {
+        const order = compareValues(
+          left.row[sort.column],
+          right.row[sort.column],
+        );
+        return (sort.direction === "ascending" ? order : -order)
+          || left.originalIndex - right.originalIndex;
+      })
+      .map(({ row }) => row);
+  }, [rows, sort]);
+
+  if (!columns.length) {
+    return <p className="empty-state">The query returned no columns.</p>;
+  }
+
+  return (
+    <div
+      className="table-scroll table-responsive"
+      role="region"
+      aria-label="Database results"
+      tabIndex="0"
+    >
+      <table className="table table-hover table-sm mb-0 align-middle">
+        <thead>
+          <tr>
+            {columns.map((column, index) => {
+              const active = sort.column === index;
+              return (
+                <th
+                  key={`${column}-${index}`}
+                  aria-sort={active ? sort.direction : "none"}
+                >
+                  <button
+                    className="sort-button"
+                    type="button"
+                    onClick={() => onSort(index)}
+                    title={`Sort by ${column}`}
+                  >
+                    {column}
+                    <span className="sort-indicator" aria-hidden="true">
+                      {active
+                        ? (sort.direction === "ascending" ? "↑" : "↓")
+                        : "↕"}
+                    </span>
+                  </button>
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          {sortedRows.map((row, rowIndex) => (
+            <tr key={rowIndex}>
+              {columns.map((column, index) => (
+                <td key={`${column}-${index}`} title={row[index] ?? "NULL"}>
+                  {row[index] === null
+                    ? <span className="null-value">NULL</span>
+                    : row[index]}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length === 0 && (
+        <p className="empty-state">
+          No rows matched this question. The query completed successfully.
+        </p>
+      )}
+    </div>
+  );
+}
+
+This component expects the server response's `rows` to be arrays whose value order matches `columns`, which is the shape produced by the Python service.
+
+I want the debug section collapsed by default and to show exactly what was asked, what SQL ran, what the database returned, and what the model said. What's a clear pattern for that?
+
+Store one boolean and toggle it from a button with `aria-expanded` and `aria-controls`. Render each stage into its own labeled section so the user can distinguish the source question, SQL, database output, and generated response:
+
+<button
+  className="debug-toggle"
+  type="button"
+  aria-expanded={debugOpen}
+  aria-controls="debug-panel"
+  onClick={() => setDebugOpen((open) => !open)}
+>
+  {debugOpen ? "Hide details" : "Debug details"}
+</button>
+
+<div
+  id="debug-panel"
+  className={`debug-panel${debugOpen ? " is-open" : ""}`}
+  hidden={!debugOpen}
+>
+  <section className="debug-box">
+    <h4>01 Original question</h4>
+    <pre>{result.question}</pre>
+  </section>
+  <section className="debug-box">
+    <h4>02 Generated SQL</h4>
+    <pre>{result.sql}</pre>
+  </section>
+  <section className="debug-box">
+    <h4>03 Database result</h4>
+    <pre>{result.result_text}</pre>
+  </section>
+  <section className="debug-box">
+    <h4>04 LLM answer</h4>
+    <pre>{result.answer}</pre>
+  </section>
+</div>
+
+React renders these values as text, not as HTML. That is important for SQL and database text: they should be visible for debugging but not interpreted as markup.
+
+Some SQL or result output could be long. How can the debug panel stay readable without expanding forever?
+
+Give each `pre` a maximum height and let its own content scroll. Allow long unbroken text to wrap so a token or generated SQL fragment does not force the entire page wide:
+
+.debug-box {
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid #e7ebf2;
+  border-radius: 7px;
+}
+
+.debug-box pre {
+  max-height: 250px;
+  margin: 0;
+  overflow: auto;
+  color: #42516b;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+The debug grid can use two columns on larger screens, with the result and answer boxes spanning both columns:
+
+.debug-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.debug-wide {
+  grid-column: 1 / -1;
+}
+
+How should the table style support sticky headings and horizontal scrolling?
+
+Keep the scroll behavior on the wrapper, make the heading sticky within that scroll area, and avoid wrapping database fields into unreadable fragments:
+
+.table-scroll {
+  max-width: 100%;
+  max-height: 480px;
+  overflow: auto;
+  border: 1px solid #e6eaf1;
+  border-radius: 7px;
+}
+
+table {
+  min-width: 100%;
+}
+
+th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #f7f9fc !important;
+  color: #596986;
+  white-space: nowrap;
+}
+
+td {
+  max-width: 380px;
+  white-space: nowrap;
+}
+
+The sticky header stays visible while moving through a long result, and the wrapper handles the wide columns rather than the whole document.
+
+What about visual focus and hover states for the sortable headings and buttons?
+
+A lightweight custom button style can preserve a clear click target without changing the table structure. Keep the background transparent in the header and use a restrained color change on hover:
+
+.sort-button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.sort-button:hover {
+  color: #3150c5;
+}
+
+.sort-indicator {
+  color: #8b98ad;
+}
+
+.examples button,
+.debug-toggle {
+  border: 1px solid #dfe5ef;
+  border-radius: 6px;
+  background: white;
+  color: #596986;
+  font-size: 11px;
+  padding: 6px 9px;
+}
+
+Keep the native focus indicator unless there is a specific replacement that remains visible. Keyboard users should be able to tab to the example, submit, debug, and sort buttons.
+
+Can you show the main layout CSS and the responsive rules in one place? I want to understand why the page still works on a narrow phone.
+
+The layout has a capped content width on desktop and then changes spacing and grid behavior below 640 pixels. The mobile connection label hides its text while keeping the status marker, the debug grid becomes one column, and the footer stacks:
+
+.app-shell {
+  max-width: 1056px;
+}
+
+.topbar {
+  min-height: 72px;
+  border-bottom: 1px solid #e1e6ef;
+}
+
+.hero {
+  max-width: 640px;
+  padding: 58px 0 34px;
+}
+
+.question-card,
+.data-card {
+  border-color: #e2e7f0;
+  border-radius: 14px;
+}
+
+@media (max-width: 640px) {
+  .hero {
+    padding: 42px 0 25px;
+  }
+
+  .question-card,
+  .data-card {
+    padding: 17px;
+  }
+
+  .section-heading,
+  .results-heading {
+    align-items: flex-start;
+  }
+
+  .connection-status {
+    font-size: 0;
+  }
+
+  .form-footer {
+    align-items: flex-end;
+  }
+
+  .privacy-note {
+    max-width: 150px;
+  }
+
+  .examples > span {
+    width: 100%;
+  }
+
+  .debug-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .debug-wide {
+    grid-column: auto;
+  }
+
+  footer {
+    flex-direction: column;
+  }
+}
+
+The small screen should still have its own result-table scroll area; the responsive table wrapper avoids squeezing every database column into the phone width.
+
+Is there a good way to make the page communicate its purpose and keep the browser request simple?
+
+Put a short title, description, viewport metadata, and the React root in the HTML shell. The browser entry remains the only script:
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f5f7fb" />
+    <meta
+      name="description"
+      content="Ask natural-language questions about the HMDA database."
+    />
+    <title>HMDA Data Assistant</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+
+Vite replaces that module entry during the production build and writes the browser assets to `dist`.
+
+I understand the browser part. How does the Python server make sure the output shape for the frontend stays consistent?
+
+It should run the same query-generation, SQL-validation, remote-execution, and answer-generation functions as the command-line application, then return one JSON object with the fields the page uses:
+
+def process_web_question(model, schema_prompt, ssh_client, question):
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Enter a database question.")
+    if len(question) > 2_000:
+        raise ValueError("The question is too long; keep it under 2,000 characters.")
+
+    _raw_response, sql = generate_sql(model, schema_prompt, question)
+    result = execute_remote_query_data(ssh_client, sql)
+    answer = generate_answer(model, question, sql, result["display"])
+    return {
+        "question": question,
+        "sql": sql,
+        "columns": result["columns"],
+        "rows": result["rows"],
+        "result_text": result["display"],
+        "answer": answer,
+    }
+
+This puts the validation and remote query on the Python side. The frontend receives only the data needed to display the outcome and the optional debug fields.
+
+What should the API do if it gets invalid JSON, something other than an object, or a request that's too large?
+
+Validate the request boundary before asking the model to do work. The server caps the body size, catches malformed UTF-8/JSON, and insists that the decoded payload is an object:
+
+MAX_REQUEST_BYTES = 16_384
+
+try:
+    content_length = int(self.headers.get("Content-Length", ""))
+except ValueError:
+    self._send_json(400, {"error": "A valid Content-Length header is required."})
+    return
+
+if content_length < 0 or content_length > MAX_REQUEST_BYTES:
+    self._send_json(413, {"error": "The request body is too large."})
+    return
+
+try:
+    payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError):
+    self._send_json(400, {"error": "Request body must be valid JSON."})
+    return
+
+if not isinstance(payload, dict):
+    self._send_json(400, {"error": "Request body must be a JSON object."})
+    return
+
+Then pass `payload.get("question")` to the same question validation function. That way a missing question and a whitespace-only question are rejected consistently.
+
+Can the API return different HTTP statuses for bad input, unsafe generated SQL, and a database connection failure?
+
+Yes. Catch only the expected error types and preserve the distinction in the JSON response. That lets the browser show the service's error text without presenting a failed query as a successful response:
+
+try:
+    response = process_web_question(
+        model,
+        schema_prompt,
+        ssh_client,
+        payload.get("question"),
+    )
+except SQLExtractionError as exc:
+    self._send_json(422, {"error": str(exc)})
+    return
+except ValueError as exc:
+    self._send_json(400, {"error": str(exc)})
+    return
+except RemoteQueryError as exc:
+    self._send_json(502, {"error": str(exc)})
+    return
+except RuntimeError as exc:
+    self._send_json(502, {"error": str(exc)})
+    return
+
+self._send_json(200, response)
+
+Don't add a broad exception handler that converts unknown failures into an ordinary answer. Unexpected errors should remain visible to the developer rather than being swallowed.
+
+Since this service uses SSH, should I send the credentials to React in the JSON request?
+
+No. Ask for the host, username, and hidden password in the terminal when starting the Python service. Establish SSH once on the Python side, retain that connection for the local server lifetime, and keep the browser request limited to the natural-language question:
+
+body: JSON.stringify({ question })
+
+The frontend should not store a password, send it in a fetch call, or include it in a debug field. The page can show a static note that the connection is local, but it should not pretend that browser-side JavaScript owns the authenticated session.
+
+Can another computer on the network use the local API if it knows my IP address?
+
+The HTTP server should bind to the loopback address, not every network interface. The server startup uses:
+
+server = HTTPServer(
+    ("127.0.0.1", args.port),
+    make_request_handler(model, schema_prompt, ssh_client),
+)
+
+The handler also checks the `Host` header against `127.0.0.1` or `localhost` and the selected local port. For POST requests, it rejects an `Origin` from a different host. Those checks complement the loopback binding; they do not replace SQL validation or SSH host-key verification.
+
+What about serving the built React files? I don't want a URL path to read arbitrary files from my computer.
+
+Resolve the requested path under the `dist` root, then verify the resolved candidate is still inside that root before reading it:
+
+relative_path = unquote(request_path).lstrip("/") or "index.html"
+root = FRONTEND_DIST.resolve()
+candidate = (root / relative_path).resolve()
+try:
+    candidate.relative_to(root)
+except ValueError:
+    self.send_error(404)
+    return
+
+if candidate.is_dir():
+    candidate = candidate / "index.html"
+if not candidate.is_file():
+    self.send_error(
+        404,
+        "Frontend build not found. Run `npm ci` and `npm run build` in tosubmit/frontend.",
+    )
+    return
+
+This prevents a path containing traversal components from escaping the static build directory. If the build is missing, the message tells you how to produce it instead of returning an empty page.
+
+How should the JSON helper include the correct content type and keep responses from being cached?
+
+Encode the payload as UTF-8 JSON, include its byte length, and add the response headers used by both success and error responses:
+
+def _send_json(self, status, payload):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    self.send_response(status)
+    self.send_header("Content-Type", "application/json; charset=utf-8")
+    self.send_header("Content-Length", str(len(body)))
+    self.send_header("Cache-Control", "no-store")
+    self.send_header("X-Content-Type-Options", "nosniff")
+    self.end_headers()
+    self.wfile.write(body)
+
+Using `ensure_ascii=False` preserves ordinary international text in the answer, and calculating `Content-Length` after encoding ensures the header counts bytes rather than Python characters.
+
+I need a quick set of frontend checks before recording. What should I verify in the browser without making up database results?
+
+Use the live service for successful database questions, and use simple interface behavior checks for the rest. The extra-credit checklist should cover:
+
+1. The question stays in the text area when it is edited, and a selected example fills the text area without submitting it.
+2. Empty or whitespace-only input cannot submit, and the button shows a loading state during a real request.
+3. A successful response displays its actual answer, columns, rows, and row count.
+4. Selecting a column sorts the displayed rows; selecting it again reverses the sort.
+5. NULL values and successful queries with no rows have readable states.
+6. A failed request displays the error and leaves the page usable for another attempt.
+7. Debug details begin closed and expose the four separate fields when opened.
+8. A narrow viewport keeps the page usable, and wide table output scrolls inside its results region.
+
+Don't substitute mocked values for the live database results in the demo. If the ILAB service is unavailable, state that it was unavailable rather than showing fabricated output as a live result.
+
+The browser page works with the loan-versus-income example. I can see the answer and table, and the debug panel shows the SQL. What should I check next?
+
+Check that the other pieces work independently rather than treating one successful question as full frontend verification. Try the owner-occupied income and denial-reason examples against the live service, open and close the debug panel, sort by a result heading, and submit another question without restarting the web server. Record only the actual result rows and answers shown in your session.
+
+I tried sorting and then submitted a different question. Should the new result keep the old sort?
+
+No; reset the sort when the new request starts. The handler sets `{ column: null, direction: "ascending" }` before the fetch, so the next response begins in the row order returned by the database. That avoids applying a previous result's column selection to a new result with a different shape.
+
+I also need the heading row count to make sense when the query returns one row versus several. How should I render it?
+
+Use the actual number of rows and a singular/plural label:
+
+<span className="row-count">
+  {result.rows.length.toLocaleString()}{" "}
+  {result.rows.length === 1 ? "row" : "rows"}
+</span>
+
+For example, zero rows reads “0 rows,” one row reads “1 row,” and larger values receive locale-appropriate separators.
+
+Could I include a short footer reminding users that this is local and read-only?
+
+Yes. Keep it informative and consistent with how the service actually works:
+
+<footer>
+  <span>HMDA Data Assistant</span>
+  <span>Local inference · Read-only queries · No credentials in browser</span>
+</footer>
+
+At small widths the footer can stack. Avoid claiming that no information is ever sent anywhere if the backend is communicating with ILAB; the precise point is that credentials remain in the local terminal and the browser UI is served on loopback.
+
+After all these pieces are together, which files should be in the frontend folder, and what is the final build check?
+
+Keep the source, entry HTML, lockfile, and package manifest. The build output is generated locally:
+
+tosubmit/
+  web_app.py
+  frontend/
+    index.html
+    package.json
+    package-lock.json
+    src/
+      main.jsx
+      styles.css
+    dist/          generated by Vite
+
+From `tosubmit/frontend`, run `npm ci` to install the pinned dependencies and `npm run build` to generate `dist`. Then start `web_app.py` from the project root and open its loopback URL. Do not copy `node_modules` into the submission. A successful build checks that Vite can compile the React source, but it does not by itself prove the live SSH/database flow; verify that separately with real questions.
+
+I ran the frontend checks. The build completed, the page loaded, the three live example questions returned results, and I could sort the table and toggle the debug panel. The page also fit on my phone-sized browser window.
+
+That is a useful incremental verification report: the production bundle built, the live request path returned responses for each example, and the main table/debug/responsive interactions were exercised. Keep the values shown in the recording tied to the actual live responses. If you have not tested a particular failure case, describe it as a code-path check rather than claiming a live failure was reproduced..
+
+How do I combine the schema prompt and my question before asking the model for SQL?
+
+Build a system message with the schema and the output rules, then a user message with the question. Validate the inputs before calling the model:
+
+def build_sql_messages(schema_prompt: str, question: str) -> list[dict[str, str]]:
+    if not question or not question.strip():
+        raise ValueError("Enter a question before generating SQL.")
+    if not schema_prompt.strip():
+        raise ValueError("The schema prompt cannot be empty.")
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You are a PostgreSQL query generator. Follow the schema and all "
+                "read-only output rules exactly.\n\n{}".format(schema_prompt)
+            ),
+        },
+        {
+            "role": "user",
+            "content": "Question:\n{}\n\nSQL:".format(question.strip()),
+        },
+    ]
+
+The schema prompt is read from the submitted text file. This keeps the instructions and table description separate from the Python implementation.
+
+How should I handle model output before sending it to the database?
+
+Treat the model response as untrusted text. Extract a candidate SQL statement, then validate it independently. Keep the raw response available for the optional debug output:
+
+def generate_sql(model, schema_prompt, question):
+    messages = build_sql_messages(schema_prompt, question)
+    response = model.create_chat_completion(
+        messages=messages,
+        temperature=0.1,
+        max_tokens=256,
+    )
+    raw_response = _completion_text(response)
+    return raw_response, extract_select_query(raw_response)
+
+The submitted version wraps model failures in a clear runtime error. Do not execute arbitrary model output directly.
+
+What if the response contains an explanation around a SQL code block?
+
+The revised extractor accepts a single SQL fence or plausible SELECT text surrounded by ordinary explanation. It still rejects malformed or multiple fences, and it validates the extracted statement before returning it. For example:
+
+Here is the query:
+```sql
+SELECT COUNT(*) FROM ais113.preliminary;
+```
+This counts the applications.
+
+The extracted SQL should be the SELECT, not the surrounding explanation. If there are multiple SQL statements or a disallowed table, report an error rather than executing a guess.
+
+How can I check that the candidate is actually a single SELECT?
+
+The application first calls the runner's single-statement checker, then parses the PostgreSQL SQL with SQLGlot. The important validation is:
+
+prepare_read_only_select(query)
+statements = [
+    statement
+    for statement in sqlglot.parse(query, read="postgres")
+    if statement is not None and not isinstance(statement, exp.Semicolon)
+]
+if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+    raise SQLExtractionError(
+        "The model must return exactly one read-only SELECT query.",
+        raw_response,
+    )
+
+The actual validator also checks for write operations inside the parsed tree and restricts table references to `ais113.preliminary` and local CTEs.
+
+The model sometimes writes `FROM preliminary` without the schema. How can the program handle that?
+
+When the parsed table is named `preliminary` and has no schema, qualify it as `ais113.preliminary` before returning the SQL. Do not silently rewrite an unrelated schema or an unrelated table. The program allows query-local CTE names separately.
+
+How should the independent ILAB runner prepare the query?
+
+It accepts the query as its first command-line argument, checks that it begins with SELECT or WITH, rejects additional statements, and wraps it in a read-only transaction:
+
+statement = query[:semicolon].rstrip() if semicolon is not None else query.rstrip()
+if not statement:
+    raise ValueError("The SQL query cannot be empty.")
+return "BEGIN TRANSACTION READ ONLY;\n{}\n;\nCOMMIT;".format(statement)
+
+The real checker also skips comments and quoted values so that a semicolon inside a SQL string is not automatically treated as an extra statement.
+
+The query failed on ILAB. How can I tell whether the problem is my model, SSH, or PostgreSQL?
+
+Test the layers separately:
+
+1. Run the runner directly on ILAB with a simple SELECT.
+2. Verify the database environment and permissions if PostgreSQL reports a connection or relation error.
+3. Check that the local SQL extractor returns the intended SELECT.
+4. Test the SSH command with the validated query.
+5. Only then test the full question-to-answer path.
+
+For example, the standalone runner can be checked with:
+
+python3 ~/ilab_script.py 'SELECT 1 AS test'
+python3 ~/ilab_script.py 'SELECT 1 AS test' --json
+
+These are diagnostic instructions, not a claim that the commands succeeded in every environment.
+
+How should the local program protect the ILAB password?
+
+Read it with `getpass.getpass()` in the terminal, connect with Paramiko, and do not put it in a URL, source file, output table, or browser request. Require a verified host key rather than automatically accepting a new one:
+
+client = paramiko.SSHClient()
+client.load_system_host_keys()
+client.set_missing_host_key_policy(paramiko.RejectPolicy())
+
+The application prompts for the host and username and removes its local password reference after attempting to connect.
+
+How is the SQL sent safely to the ILAB runner?
+
+The application quotes the validated query as one shell argument and runs the script through the SSH command channel:
+
+query = extract_select_query(sql)
+command = "{} {}".format(REMOTE_RUNNER_COMMAND, shlex.quote(query))
+output = _execute_remote_command(ssh_client, command)
+
+The remote program runs `psql`; the local application is not forwarding the database port to the browser.
+
+The answer model returned only a number. How can I ask it to explain the result?
+
+Include the original question, executed SQL, and database result in the second prompt. Ask for a concise sentence grounded only in those results:
+
+Answer the user's question in one concise natural-language sentence
+using only the database results below.
+Do not infer facts that are not shown in the results.
+If the results are empty, incomplete, or do not answer the question,
+say so plainly.
+
+For a count result, the answer can describe what was counted instead of returning an unexplained bare value.
+
+What if the query returns too many rows for the model's context?
+
+The web workflow passes at most 100 result rows into the summary and tells the model when only a subset is included. The result-text prompt also has a character limit. The browser still receives the full structured result returned by the query:
+
+summarized_rows = rows[:MAX_SUMMARY_ROWS]
+summary = format_result_table(columns, summarized_rows)
+if len(rows) > MAX_SUMMARY_ROWS:
+    summary += "\n[Summary includes the first {} of {} result rows.]".format(
+        MAX_SUMMARY_ROWS,
+        len(rows),
+    )
+
+An incomplete summary must not be presented as if it covered every omitted result.
+
+How does the interactive program recover after a bad question?
+
+Report the model, SQL-extraction, SSH, or database error for that question and return to the input loop. The loop ends only if the user enters exactly `exit`; other input is treated as a question or a validation error:
+
+if question == "exit":
+    output_fn("Goodbye.")
+    return
+if not question.strip():
+    output_fn("ERROR: Enter a question, or type the exact string exit to quit.")
+    continue
+process_question(model, schema_prompt, run_query, question, debug, output_fn)
+
+How should I test that behavior without a database password in the tests?
+
+Use mocks for the model and query runner. Check that an invalid response produces an error, a later valid question can still run, and exact `exit` does not invoke either dependency. Mock tests do not prove that the real SSH connection or live database works.
+
+Now I want the extra-credit frontend to use the same local application. What should the components be?
+
+The implementation uses a React page for the question, results, sorting, and debug display, plus a small local Python HTTP service. The browser sends the question to the local service; the service uses the existing model, SQL validation, and ILAB query runner.
+
+How can the Python service build a browser response?
+
+The core processing sequence is:
+
+_raw_response, sql = generate_sql(model, schema_prompt, question)
+result = execute_remote_query_data(ssh_client, sql)
+summary_results = summarize_result_rows(result["columns"], result["rows"])
+answer = generate_answer(model, question, sql, summary_results)
+return {
+    "question": question,
+    "sql": sql,
+    "columns": result["columns"],
+    "rows": result["rows"],
+    "result_text": result["display"],
+    "answer": answer,
+}
+
+Input validation happens before this sequence. The response contains no SSH password.
+
+Why does the browser need structured columns and rows instead of only the aligned terminal table?
+
+Arrays let React render one cell per value, display NULL consistently, and sort by a selected column without trying to split an aligned text table. The readable result text is still useful in the debug view and for summarization.
+
+How can the ILAB script return structured data?
+
+The optional `--json` mode asks `psql` for CSV, parses its output, and writes a JSON object with `columns` and `rows`. A unique null marker distinguishes database NULL values from ordinary text values:
+
+json.dump({"columns": columns, "rows": rows}, sys.stdout, ensure_ascii=False)
+sys.stdout.write("\n")
+
+The local service checks that the returned columns are strings and every row has the expected number of cells before handing the data to React.
+
+The browser reports that `--json` is an unrecognized argument. What should I check?
+
+That usually means the copy of the runner in the ILAB home directory is older than the local version. Copy the updated `ilab_script.py` to `~/ilab_script.py`, then test the JSON mode directly on ILAB. The application reports an actionable error for this specific mismatch.
+
+The local server should not accept requests from an unrelated website. What checks does it use?
+
+It binds to `127.0.0.1`, restricts the Host header to the local server, and rejects POST requests with an unexpected Origin. It also checks the request size and requires a JSON object. These protections do not replace the SQL validator or database permissions.
+
+What React state is needed for the frontend?
+
+The page tracks the question, response, error, loading state, debug-panel visibility, and sorting choice:
+
+const [question, setQuestion] = useState("");
+const [result, setResult] = useState(null);
+const [error, setError] = useState("");
+const [loading, setLoading] = useState(false);
+const [debugOpen, setDebugOpen] = useState(false);
+const [sort, setSort] = useState({ column: null, direction: "ascending" });
+
+Keeping these values in state allows a second question without restarting the application.
+
+How does the form submit a question?
+
+The submit handler prevents the default form navigation, clears the previous result and error, sends JSON to the local API, and displays the returned data or error:
+
+const response = await fetch("/api/query", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ question }),
+});
+const payload = await response.json();
+if (!response.ok) {
+  throw new Error(payload.error || `The request failed (${response.status}).`);
+}
+setResult(payload);
+
+The actual handler resets the loading state in `finally`, so the button is usable again after either success or failure.
+
+The question box looks narrow and unstyled. How can I make it easier to use?
+
+Give the question card a centered maximum width, make the textarea fill the card, and add padding, a border, and a visible focus style:
+
+.question-card {
+  width: 100%;
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 26px;
+  border-color: #e2e7f0;
+  border-radius: 14px;
+}
+
+.question-input {
+  display: block;
+  width: 100%;
+  min-height: 150px;
+  margin: 20px auto 0;
+  padding: 15px 16px;
+  border: 1px solid #d5deed;
+  border-radius: 10px;
+  background: #fbfcff;
+  color: #17233c;
+  resize: vertical;
+}
+
+The submitted stylesheet also provides a focus ring and a smaller minimum height on narrow screens.
+
+How should the page show example questions?
+
+Keep the example text and button label together, then populate the controlled textarea when the user clicks one:
+
+{examples.map(({ question: example, label }) => (
+  <button key={example} type="button" onClick={() => setQuestion(example)}>
+    {label}
+  </button>
+))}
+
+The examples include loan versus income, owner-occupied income, denial reasons, and highest non-NULL loan amounts.
+
+How can a user sort the returned table?
+
+Keep the active column and direction in state. Render a button in each column header and update the state when clicked:
+
+function sortBy(column) {
+  setSort((current) => ({
+    column,
+    direction:
+      current.column === column && current.direction === "ascending"
+        ? "descending"
+        : "ascending",
+  }));
+}
+
+The table sorts a copy of the rows, compares numeric-looking values numerically, and retains original row order when values compare equally. It renders database NULL values explicitly rather than hiding them.
+
+How can I make the table usable for wide or long outputs?
+
+Put it in a scrollable region with a maximum height and horizontal overflow. Keep column headers accessible as buttons and show the number of returned rows. An empty result should show a clear message instead of pretending there was a query failure.
+
+What needs to be in the toggleable debugging view?
+
+Show four separate sections: the original question, generated SQL, database result, and model answer. Tie the toggle's expanded state to the panel:
+
+<button
+  type="button"
+  aria-expanded={debugOpen}
+  aria-controls="debug-panel"
+  onClick={() => setDebugOpen((open) => !open)}
+>
+  {debugOpen ? "Hide details" : "Debug details"}
+</button>
+
+Do not display SSH credentials in the debug panel or send them to the browser.
+
+The frontend build could not resolve the React import and used a Vite executable from a parent directory. How was that fixed?
+
+Set-Location .\tosubmit\frontend
+npm ci
+npm run build
+Set-Location ..\..
+
+Why does a successful frontend build not prove that the application works end to end?
+
+Vite can compile the interface without opening an SSH connection, running the model, or querying PostgreSQL. A real end-to-end check also needs the local model, the current ILAB runner, working credentials, database access, and a live query.
+
+The highest-loan demo showed NULL values. Why did that happen, and how should I fix the prompt?
+
+PostgreSQL sorts NULL values first by default for descending order. For this question, filter out NULL loan amounts before ordering and limiting the output:
+
+SELECT sequence_number, county_name, loan_type_name, loan_amount_000s
+FROM ais113.preliminary
+WHERE loan_amount_000s IS NOT NULL
+ORDER BY loan_amount_000s DESC
+LIMIT 25;
+
+This is an illustrative query, not a claim about a particular generated response. Inspect the actual generated SQL and returned values during the recording.
+
+What should I show in the extra-credit recording?
+
+Use the running frontend with live results, submit multiple questions, demonstrate sorting, and open the debug panel so its four sections are visible. For the highest-loan question, check that the result has no NULL loan amounts. Start recording after entering credentials and avoid displaying private information.
+
+What was verified after the revisions?
+
+The recorded revision session reports 45 passing local tests, a successful production frontend build, and a visual check of the rendered question area. Those tests use mocks for external boundaries. The user subsequently reported that the recorded frontend worked, sorting worked, and the highest-loan output contained no NULL values. Grader account permissions and the professor's interpretation of the many-table requirement were not independently verified.
+
+Additional verification of the revised prompt
+
+The current revision added two illustrative INSERT rows to the schema prompt and tested SQL generation with the local model. An initial top-25 response used an outer query that could return extra tied rows; a later response put ordering and LIMIT only inside a CTE. After adding direct top-25 guidance and an example, the model returned:
+
+SELECT sequence_number, county_name, loan_type_name, loan_amount_000s
+FROM ais113.preliminary
+WHERE loan_amount_000s IS NOT NULL
+ORDER BY loan_amount_000s DESC
+LIMIT 25;
+
+In the same iteration, the model initially generated a denial-reason query using only the first reason field. The prompt was expanded with a three-slot UNION ALL example. In the subsequent five-question local-model check, the generated denial query included all three reason fields and the top-25 queries had an outer ORDER BY and LIMIT 25. This checked generated SQL locally; it did not execute those five queries against ILAB.
+

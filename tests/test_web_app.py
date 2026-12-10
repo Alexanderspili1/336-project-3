@@ -143,9 +143,37 @@ class WebQuestionTests(unittest.TestCase):
             generate_sql.call_args.args[0],
             "How many?",
             "SELECT 42;",
-            "| count |\n| 42 |",
+            ilab_script.format_result_table(["count"], [["42"]]),
         )
         self.assertNotIn("password", json.dumps(response).lower())
+
+    @patch("web_app.generate_answer", return_value="The results are available.")
+    @patch(
+        "web_app.execute_remote_query_data",
+        return_value={
+            "columns": ["value"],
+            "rows": [[str(index)] for index in range(database_llm.MAX_SUMMARY_ROWS + 1)],
+            "display": "all rows",
+        },
+    )
+    @patch("web_app.generate_sql", return_value=("SELECT value;", "SELECT value;"))
+    def test_summary_receives_only_the_configured_number_of_rows(
+        self,
+        _generate_sql,
+        _execute_query,
+        generate_answer,
+    ):
+        response = web_app.process_web_question(
+            Mock(),
+            "schema",
+            Mock(),
+            "List values.",
+        )
+
+        self.assertEqual(len(response["rows"]), database_llm.MAX_SUMMARY_ROWS + 1)
+        summary = generate_answer.call_args.args[3]
+        self.assertIn("first 100 of 101 result rows", summary)
+        self.assertNotIn("| 100 |", summary)
 
     def test_question_validation_rejects_empty_and_overlong_input(self):
         for question in ("  ", "x" * (web_app.MAX_QUESTION_LENGTH + 1), None):

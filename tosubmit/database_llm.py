@@ -40,6 +40,8 @@ MODEL_PATH_ENV = "QWEN_GGUF_PATH"
 DEFAULT_SSH_HOST = "ilab.cs.rutgers.edu"
 REMOTE_RUNNER_COMMAND = 'python3 "$HOME/ilab_script.py"'
 REMOTE_QUERY_TIMEOUT = 120
+MAX_SUMMARY_ROWS = 100
+MAX_SUMMARY_RESULT_CHARS = 12_000
 
 
 class SQLExtractionError(ValueError):
@@ -88,29 +90,77 @@ def build_sql_messages(schema_prompt: str, question: str) -> list[dict[str, str]
 
 
 def extract_select_query(raw_response: str) -> str:
-    """Extract exactly one SELECT/WITH statement from model output or a SQL code fence."""
+    """Extract and validate one SELECT/WITH statement from model output."""
     if not raw_response or not raw_response.strip():
         raise SQLExtractionError("The model returned an empty response.", raw_response or "")
 
     response = raw_response.strip()
-    fenced = re.fullmatch(
-        r"\A```(?:sql)?[ \t]*(?:\r?\n)?(.*?)\r?\n?```\Z",
-        response,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
     if "```" in response:
-        if fenced is None:
+        fences = re.findall(
+            r"```(?:sql)?[ \t]*(?:\r?\n)?(.*?)\r?\n?```",
+            response,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if response.count("```") != 2 or len(fences) != 1:
             raise SQLExtractionError(
                 "The model response contains malformed or multiple code fences.",
                 raw_response,
             )
-        response = fenced.group(1).strip()
+        candidates = _sql_candidates(fences[0])
+    else:
+        candidates = _sql_candidates(response)
 
+    last_error = SQLExtractionError(
+        "The model must return exactly one read-only SELECT query.",
+        raw_response,
+    )
+    for candidate in candidates:
+        try:
+            return _validate_select_query(candidate, raw_response)
+        except SQLExtractionError as exc:
+            last_error = exc
+    raise last_error
+
+
+def _sql_candidates(text: str) -> list[str]:
+    """Find plausible SQL spans, allowing ordinary prose before or after a query."""
+    start = re.search(r"\b(?:SELECT|WITH)\b", text, flags=re.IGNORECASE)
+    if not start:
+        return [text.strip()]
+    candidates = []
+    fragment = text[start.start():]
+    boundaries = {len(fragment)}
+    boundaries.update(match.end() for match in re.finditer(r";", fragment))
+    for boundary in sorted(boundaries, reverse=True):
+        candidate = fragment[:boundary].strip()
+        trailing_text = fragment[boundary:].strip()
+        if trailing_text and (
+            ";" in trailing_text
+            or re.search(
+                r"\b(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|CREATE|COPY)\b",
+                trailing_text,
+                flags=re.IGNORECASE,
+            )
+            or re.match(
+                r"(?:WHERE|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|FETCH|"
+                r"UNION|INTERSECT|EXCEPT|JOIN|LEFT|RIGHT|FULL|INNER|CROSS)\b",
+                trailing_text,
+                flags=re.IGNORECASE,
+            )
+        ):
+            continue
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+def _validate_select_query(query: str, raw_response: str) -> str:
+    """Enforce the read-only statement and table restrictions on one SQL candidate."""
     try:
-        prepare_read_only_select(response)
+        prepare_read_only_select(query)
         statements = [
             statement
-            for statement in sqlglot.parse(response, read="postgres")
+            for statement in sqlglot.parse(query, read="postgres")
             if statement is not None and not isinstance(statement, exp.Semicolon)
         ]
     except ValueError as exc:
@@ -142,7 +192,19 @@ def extract_select_query(raw_response: str) -> str:
                 "Only the ais113.preliminary table and query-local CTEs are allowed.",
                 raw_response,
             )
-    return statement.sql(dialect="postgres") if changed else response
+    return statement.sql(dialect="postgres") if changed else query
+
+
+def summarize_result_rows(columns: list[str], rows: list[list[str | None]]) -> str:
+    """Format a bounded number of rows for the model's answer-generation step."""
+    summarized_rows = rows[:MAX_SUMMARY_ROWS]
+    summary = format_result_table(columns, summarized_rows)
+    if len(rows) > MAX_SUMMARY_ROWS:
+        summary += "\n[Summary includes the first {} of {} result rows.]".format(
+            MAX_SUMMARY_ROWS,
+            len(rows),
+        )
+    return summary
 
 
 def build_results_prompt(question: str, sql: str, results: str) -> str:
@@ -153,6 +215,17 @@ def build_results_prompt(question: str, sql: str, results: str) -> str:
         raise ValueError("The executed SQL cannot be empty.")
     if not results.strip():
         raise ValueError("Database results are required to summarize an answer.")
+    summary_results = results.strip()
+    if len(summary_results) > MAX_SUMMARY_RESULT_CHARS:
+        cutoff = summary_results.rfind("\n", 0, MAX_SUMMARY_RESULT_CHARS)
+        if cutoff < 1:
+            cutoff = MAX_SUMMARY_RESULT_CHARS
+        summary_results = (
+            summary_results[:cutoff].rstrip()
+            + "\n[Summary input truncated after {} characters.]".format(
+                MAX_SUMMARY_RESULT_CHARS
+            )
+        )
     return (
         "Answer the user's question in one concise natural-language sentence "
         "using only the database results below. Do not return only a bare number "
@@ -164,7 +237,7 @@ def build_results_prompt(question: str, sql: str, results: str) -> str:
         "Executed SQL:\n{}\n\n"
         "Database results:\n{}\n\n"
         "Answer:"
-    ).format(question.strip(), sql.strip(), results.strip())
+    ).format(question.strip(), sql.strip(), summary_results)
 
 
 def _completion_text(response: dict[str, Any]) -> str:

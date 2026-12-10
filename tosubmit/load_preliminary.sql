@@ -1,4 +1,5 @@
--- 01:198:336:01 - Project 1 - Dr. Gale
+-- Project 2 reuses the Preliminary loader originally created for Project 1.
+-- 01:198: 336:01 - Project 1 - Dr. Gale
 -- Alexander Spiliotopoulos - ais113
 -- Jake Giacone  - jpg258 
 -- Ashar Zaide - aaz41

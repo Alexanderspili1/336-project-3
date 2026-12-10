@@ -13,9 +13,14 @@ class SQLPromptTests(unittest.TestCase):
     def test_prompt_file_contains_schema_examples_and_read_only_instructions(self):
         prompt = database_llm.load_schema_prompt()
         self.assertIn("CREATE TABLE ais113.preliminary", prompt)
-        self.assertIn("INSERT INTO ais113.preliminary", prompt)
+        self.assertEqual(prompt.count("INSERT INTO ais113.preliminary"), 2)
+        self.assertIn("Illustrative sample rows only", prompt)
+        self.assertIn("Never execute or generate them", prompt)
         self.assertIn("exactly one SQL SELECT", prompt)
         self.assertIn("ais113.preliminary", prompt)
+        self.assertIn("county_name text", prompt)
+        self.assertIn("applicant_race_name_1 text", prompt)
+        self.assertIn("loan_amount_000s IS NOT NULL", prompt)
         self.assertIn("denial_reason_3 IS NOT NULL", prompt)
 
     def test_build_sql_messages_include_schema_and_question(self):
@@ -41,6 +46,21 @@ class SQLExtractionTests(unittest.TestCase):
         response = "```sql SELECT 1;```"
         self.assertEqual(database_llm.extract_select_query(response), "SELECT 1;")
 
+    def test_extracts_sql_with_prose_around_it(self):
+        response = (
+            "Here is the query you requested:\n"
+            "SELECT COUNT(*) FROM ais113.preliminary;\n"
+            "This counts all applications."
+        )
+        self.assertEqual(
+            database_llm.extract_select_query(response),
+            "SELECT COUNT(*) FROM ais113.preliminary;",
+        )
+
+    def test_extracts_a_fence_surrounded_by_explanation(self):
+        response = "Query:\n```sql\nSELECT 1;\n```\nThis returns one row."
+        self.assertEqual(database_llm.extract_select_query(response), "SELECT 1;")
+
     def test_accepts_cte_and_trailing_comment(self):
         response = "WITH totals AS (SELECT 1 AS n) SELECT n FROM totals; -- done"
         self.assertEqual(database_llm.extract_select_query(response), response)
@@ -52,7 +72,7 @@ class SQLExtractionTests(unittest.TestCase):
     def test_rejects_empty_prose_non_select_and_multiple_statements(self):
         invalid = (
             "",
-            "Here is the query: SELECT 1",
+            "Here is the query you requested.",
             "UPDATE ais113.preliminary SET action_taken = 1",
             "SELECT 1; SELECT 2;",
             "SELECT * FROM another_table",
@@ -64,6 +84,27 @@ class SQLExtractionTests(unittest.TestCase):
             with self.subTest(response=response):
                 with self.assertRaises(database_llm.SQLExtractionError):
                     database_llm.extract_select_query(response)
+
+    def test_rejects_sql_with_an_extra_statement_after_surrounding_prose(self):
+        response = "Query:\nSELECT 1;\nDELETE FROM ais113.preliminary;"
+        with self.assertRaises(database_llm.SQLExtractionError):
+            database_llm.extract_select_query(response)
+
+    def test_rejects_incomplete_multiline_queries_without_dropping_clauses(self):
+        responses = (
+            "SELECT COUNT(*) FROM ais113.preliminary\nWHERE action_taken =",
+            "SELECT * FROM ais113.preliminary\nWHERE loan_amount_000s >;",
+            "WITH x AS (SELECT * FROM ais113.preliminary) SELECT * FROM x\nWHERE sequence_number =",
+            "SELECT * FROM ais113.preliminary;\nWHERE action_taken = 3",
+        )
+        for response in responses:
+            with self.subTest(response=response):
+                with self.assertRaises(database_llm.SQLExtractionError):
+                    database_llm.extract_select_query(response)
+
+    def test_preserves_complete_multiline_query(self):
+        response = "SELECT * FROM ais113.preliminary\nWHERE action_taken = 3"
+        self.assertEqual(database_llm.extract_select_query(response), response)
 
     def test_extraction_error_retains_raw_response_for_debugging(self):
         response = "I cannot produce a query."
@@ -90,6 +131,21 @@ class ResultsPromptTests(unittest.TestCase):
             with self.subTest(values=values):
                 with self.assertRaises(ValueError):
                     database_llm.build_results_prompt(*values)
+
+    def test_summary_rows_and_text_are_bounded(self):
+        rows = [[str(index)] for index in range(database_llm.MAX_SUMMARY_ROWS + 1)]
+        summary = database_llm.summarize_result_rows(["value"], rows)
+        self.assertIn("first 100 of 101 result rows", summary)
+        self.assertNotIn("| 100 |", summary)
+        self.assertIn("| 99    |", summary)
+
+        results = "row\n" * (database_llm.MAX_SUMMARY_RESULT_CHARS + 1)
+        prompt = database_llm.build_results_prompt("Question", "SELECT 1;", results)
+        self.assertIn("Summary input truncated", prompt)
+        self.assertLessEqual(
+            len(prompt.split("Database results:\n", 1)[1].split("\n\nAnswer:", 1)[0]),
+            database_llm.MAX_SUMMARY_RESULT_CHARS + 100,
+        )
 
     def test_generate_sql_preserves_raw_response_and_returns_validated_sql(self):
         raw_response = "```sql\nSELECT 1;\n```"
